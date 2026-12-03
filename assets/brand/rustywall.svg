@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>RustyWall</title>
+  <rect width="64" height="64" rx="14" fill="#293C46"/>
+  <rect x="9.7" y="12.7" width="44.6" height="38.6" rx="5.3" fill="#F4E9D7"/>
+  <rect x="12.3" y="15.3" width="39.4" height="33.4" rx="2.7" fill="#293C46"/>
+  <g fill="#F4E9D7">
+    <rect x="12" y="22.1" width="40" height="1.8"/>
+    <rect x="12" y="36.1" width="40" height="1.8"/>
+    <rect x="24.1" y="23" width="1.8" height="26"/>
+    <rect x="38.1" y="23" width="1.8" height="26"/>
+  </g>
+  <rect x="26.5" y="25" width="11" height="10.5" rx="1" fill="#CC7952"/>
+</svg>

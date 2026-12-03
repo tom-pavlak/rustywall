@@ -1,0 +1,112 @@
+name: Build Raspberry Pi release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    container: rust:bookworm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run tests
+        run: |
+          rustc --version
+          bash -n install.sh
+          cargo test --locked --all-features
+      - name: Generate notices and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked --features cli cargo-about --version '=0.9.3'
+          notices="$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          cargo about generate --locked --fail --output-file "$notices" about.hbs
+          grep -Eq -- '^- ical [0-9]' "$notices"
+          RUSTYWALL_RELEASE_NOTICES="$notices" cargo build --locked --release
+          target/release/rustywall --licenses | tail -c "$(wc -c < "$notices")" | cmp - "$notices"
+      - name: Package installer and binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          install -m 0755 target/release/rustywall dist/rustywall-linux-aarch64
+          (cd dist && sha256sum rustywall-linux-aarch64 > rustywall-linux-aarch64.sha256)
+          cp "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" dist/THIRD-PARTY-NOTICES.txt
+          cp LICENSE dist/LICENSE
+          cp assets/fonts/lato/OFL.txt dist/Lato-OFL.txt
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]
+            release_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+            sed "s|^default_release_url=''|default_release_url='$release_url'|" install.sh > dist/install.sh
+          else
+            cp install.sh dist/install.sh
+          fi
+          bash -n dist/install.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rustywall-linux-aarch64
+          path: dist/
+          if-no-files-found: error
+
+  prepare-release:
+    name: Prepare draft release
+    if: github.ref_type == 'tag'
+    needs: arm64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: draft-release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rustywall-linux-aarch64
+          path: dist
+      - name: Attach release files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=(
+            dist/install.sh
+            dist/rustywall-linux-aarch64
+            dist/rustywall-linux-aarch64.sha256
+            dist/LICENSE
+            dist/Lato-OFL.txt
+            dist/THIRD-PARTY-NOTICES.txt
+          )
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          (cd dist && sha256sum --check rustywall-linux-aarch64.sha256)
+          release_url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$GITHUB_REF_NAME"
+          grep -Fxq "default_release_url='$release_url'" dist/install.sh
+
+          release_state=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$GITHUB_REF_NAME" '.[] | select(.tag_name == $tag) | .draft')
+          case "$release_state" in
+            '')
+              gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --draft \
+                --title "$GITHUB_REF_NAME" --notes ''
+              ;;
+            true)
+              gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+              ;;
+            false)
+              printf 'Release %s is already published.\n' "$GITHUB_REF_NAME"
+              ;;
+            *)
+              printf 'More than one release matches %s.\n' "$GITHUB_REF_NAME" >&2
+              exit 1
+              ;;
+          esac

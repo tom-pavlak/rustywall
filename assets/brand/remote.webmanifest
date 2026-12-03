@@ -1,0 +1,12 @@
+{
+  "id": "/remote",
+  "name": "RustyWall Remote",
+  "short_name": "Remote",
+  "start_url": "/remote",
+  "scope": "/remote",
+  "display": "standalone",
+  "icons": [
+    { "src": "/remote/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/remote/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

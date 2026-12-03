@@ -1,0 +1,12 @@
+{
+  "id": "/",
+  "name": "RustyWall",
+  "short_name": "RustyWall",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "icons": [
+    { "src": "/brand/calendar-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/brand/calendar-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

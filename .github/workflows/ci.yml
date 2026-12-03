@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust-checks:
+    name: Rust checks
+    runs-on: ubuntu-24.04
+    container: rust:bookworm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check installer syntax
+        run: bash -n install.sh
+      - name: Check Rust formatting
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all --check
+      - name: Run tests
+        run: |
+          rustc --version
+          cargo test --locked --all-features

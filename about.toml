@@ -1,0 +1,28 @@
+targets = ["aarch64-unknown-linux-gnu"]
+ignore-dev-dependencies = true
+private = { ignore = true }
+workarounds = ["chrono", "ring", "rustix"]
+
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[ring]
+accepted = ["OpenSSL"]
+
+[ical.clarify]
+license = "Apache-2.0"
+
+[[ical.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "bd9df84b6904dfb10da00376fbb057f9927074ed967522ee8f8ec9a8f53c5020"
