@@ -11,9 +11,8 @@ use crate::{
     google::api::Calendar,
     meals::{self, School},
     settings::{
-        Config, LegendEntry, LegendMode, SIDEBAR_MAX_LOOKAHEAD, SIDEBAR_MAX_WIDTH,
-        SIDEBAR_MIN_WIDTH, Section, Sidebar, SidebarModules, SidebarOrder, TemperatureUnit,
-        Weather, WeatherMode, WeatherProvider,
+        Config, LegendEntry, LegendMode, SIDEBAR_MAX_LOOKAHEAD, Section, Sidebar, SidebarModules,
+        SidebarOrder, TemperatureUnit, Weather, WeatherMode, WeatherProvider,
     },
     weather::Snapshot as WeatherSnapshot,
 };
@@ -38,6 +37,7 @@ pub struct CountdownSearch {
 
 pub fn page(
     config: &Config,
+    household: &crate::chores::Household,
     sources: &[Source],
     meal_sources: &[Source],
     forecast: &WeatherSnapshot,
@@ -60,6 +60,7 @@ pub fn page(
             Section::Sidebar => "sidebar",
             Section::Weather => "weather",
             Section::Countdowns => "countdowns",
+            Section::Household => "household",
         })
         .or(requested_panel)
         .or_else(|| google_calendars.is_some().then_some("calendars"))
@@ -82,8 +83,18 @@ pub fn page(
     };
     let sidebar_summary = format!(
         "Calendar: {} · Agenda: {}",
-        sidebar_modules_summary(config.sidebar.calendar, config.sidebar.order,),
-        sidebar_modules_summary(config.sidebar.agenda, config.sidebar.order,),
+        sidebar_modules_summary(
+            config.sidebar.calendar,
+            config.sidebar.order,
+            household.available(),
+            household.has_reward_goals()
+        ),
+        sidebar_modules_summary(
+            config.sidebar.agenda,
+            config.sidebar.order,
+            household.available(),
+            household.has_reward_goals()
+        ),
     );
     let saved_names = config
         .display_names
@@ -128,7 +139,13 @@ pub fn page(
                             {countdowns::settings(sources, selections, now, search, &config.display_names)}
                         })}
                     {accordion("sidebar", "Sidebar", sidebar_summary, Icon::Sidebar,
-                        open("sidebar"), sidebar(config.sidebar, feedback))}
+                        open("sidebar"), sidebar(config.sidebar, household.available(), household.rewards_enabled(), feedback))}
+                    {accordion("household", "Household & chores",
+                        if household.enabled { count(household.members.len(), "member", "members") } else { "Off".into() },
+                        Icon::Chores, open("household"), view! {
+                            {notice(feedback, Section::Household)}
+                            {super::chores::settings(household)}
+                        })}
                     {accordion("school-meals", "School menus", school_summary(&config.meals.schools), Icon::Utensils,
                         open("school-meals"), school_meals(&config.meals, sources, meal_sources, feedback))}
                     {accordion("display-names", "Display names", count(saved_names, "saved name", "saved names"), Icon::Text,
@@ -803,6 +820,10 @@ fn display(
                     {legend_editor(&config.legend_entries, sources, config.legend_mode == LegendMode::Custom)}
                 </div>
             </section>
+            <label class="settings-checkbox">
+                <input type="checkbox" role="switch" name="show_wall_version" value="1" checked=config.show_wall_version/>
+                "Show version on wall display"
+            </label>
             <p class="settings-detail">"Display time zone · "{zone}</p>
             <div class="settings-actions"><button type="submit">"Save appearance"</button></div>
         </form>
@@ -990,12 +1011,19 @@ fn calendar_layout(config: &Config, feedback: Option<Feedback>) -> impl IntoView
     }
 }
 
-fn sidebar_modules_summary(modules: SidebarModules, order: SidebarOrder) -> String {
+fn sidebar_modules_summary(
+    modules: SidebarModules,
+    order: SidebarOrder,
+    chores_available: bool,
+    goals_available: bool,
+) -> String {
     let today = modules.today.then_some("Today");
     let upcoming = modules.upcoming.then_some("Upcoming");
+    let chores = (modules.chores && chores_available).then_some("Chores");
+    let goals = (modules.rewards && goals_available).then_some("Reward goals");
     let modules = match order {
-        SidebarOrder::TodayFirst => [today, upcoming],
-        SidebarOrder::UpcomingFirst => [upcoming, today],
+        SidebarOrder::TodayFirst => [today, upcoming, chores, goals],
+        SidebarOrder::UpcomingFirst => [upcoming, today, chores, goals],
     };
     let names: Vec<_> = modules.into_iter().flatten().collect();
     if names.is_empty() {
@@ -1005,7 +1033,12 @@ fn sidebar_modules_summary(modules: SidebarModules, order: SidebarOrder) -> Stri
     }
 }
 
-fn sidebar(config: Sidebar, feedback: Option<Feedback>) -> impl IntoView + use<> {
+fn sidebar(
+    config: Sidebar,
+    chores_available: bool,
+    rewards_enabled: bool,
+    feedback: Option<Feedback>,
+) -> impl IntoView + use<> {
     let calendar = config.calendar;
     let agenda = config.agenda;
     let rows = [
@@ -1023,7 +1056,15 @@ fn sidebar(config: Sidebar, feedback: Option<Feedback>) -> impl IntoView + use<>
             "sidebar_agenda_upcoming",
             agenda.upcoming,
         ),
+        (
+            "Chores",
+            "sidebar_calendar_chores",
+            calendar.chores,
+            "sidebar_agenda_chores",
+            agenda.chores,
+        ),
     ];
+    let show_chore_note = (calendar.chores || agenda.chores) && !chores_available;
     let options_open =
         feedback.is_some_and(|feedback| feedback.section == Section::Sidebar && feedback.error);
     view! {
@@ -1043,18 +1084,29 @@ fn sidebar(config: Sidebar, feedback: Option<Feedback>) -> impl IntoView + use<>
                             {sidebar_cell(agenda_name, agenda_on, format!("{module} in Agenda"))}
                         </tr>
                     }).collect_view()}
+                    {rewards_enabled.then(|| view! {
+                        <tr>
+                            <th scope="row">"Reward goals"</th>
+                            {sidebar_cell("sidebar_calendar_rewards", calendar.rewards, "Reward goals in Calendar".into())}
+                            {sidebar_cell("sidebar_agenda_rewards", agenda.rewards, "Reward goals in Agenda".into())}
+                        </tr>
+                    })}
                 </tbody>
             </table>
+            {(!rewards_enabled && calendar.rewards).then(|| view! {
+                <input type="hidden" name="sidebar_calendar_rewards" value="1"/>
+            })}
+            {(!rewards_enabled && agenda.rewards).then(|| view! {
+                <input type="hidden" name="sidebar_agenda_rewards" value="1"/>
+            })}
+            {show_chore_note.then(|| view! {
+                <p class="settings-detail">"The Chores module appears when chores are enabled and the household has a member."</p>
+            })}
             <p class="settings-detail">"The sidebar hides automatically when the current view has no modules to show."</p>
             <details class="settings-disclosure settings-advanced sidebar-shared" open=options_open>
                 <summary>"Shared sidebar options"<span class="settings-chevron">{icon(Icon::Chevron)}</span></summary>
                 <div class="settings-disclosure-body">
                 <div class="sidebar-settings-fields">
-                    <label class="settings-field">
-                        "Width (%)"
-                        <input type="number" name="sidebar_width" value=config.width.to_string()
-                            min=SIDEBAR_MIN_WIDTH.to_string() max=SIDEBAR_MAX_WIDTH.to_string() required/>
-                    </label>
                     <label class="settings-field">
                         "Module order"
                         <select name="sidebar_order">

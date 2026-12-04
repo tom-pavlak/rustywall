@@ -1,6 +1,6 @@
 [package]
 name = "rustywall"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -17,6 +17,7 @@ getrandom = "0.4"
 ical = { version = "0.11", default-features = false, features = ["ical"] }
 leptos = { version = "0.8", features = ["ssr"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
 rrule = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

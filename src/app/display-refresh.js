@@ -22,7 +22,11 @@ function observeDisplayLayout(layout, elements, signal) {
     }, { once: true });
 }
 
-const regionSelectors = [".board-header", ".calendar-viewport, .weekly-agenda", ".agenda", ".school-meals"];
+const regionSelectors = [".board-header", ".calendar-layout, .weekly-agenda", ".agenda", ".wall-version"];
+
+function scrollTarget(region) {
+    return region.querySelector(".calendar-viewport") ?? region;
+}
 
 function readDisplay(page) {
     const board = page.querySelector(".board");
@@ -56,10 +60,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     function fitDisplay() {
         layout?.abort();
         layout = new AbortController();
-        const [, calendar, sidebar, footer] = regions.map(region => region.node);
-        fitSchoolMenus(board, footer, layout.signal);
-        if (calendar.matches(".weekly-agenda")) fitWeeklyAgenda(calendar, layout.signal);
-        else fitEventTitles(calendar, layout.signal);
+        const [, display, sidebar] = regions.map(region => region.node);
+        if (display.matches(".weekly-agenda")) fitWeeklyAgenda(display, layout.signal);
+        else {
+            const calendar = scrollTarget(display);
+            fitSchoolMenus(display, calendar, layout.signal);
+            fitEventTitles(calendar, layout.signal);
+        }
         fitSidebar(sidebar, layout.signal);
     }
 
@@ -97,19 +104,20 @@ document.addEventListener("DOMContentLoaded", async () => {
             const current = regions[index];
             if (current.markup === markup) return;
             if (index === 0) {
-                // The header keeps its identity for the menu's size observer.
                 current.node.replaceChildren(...node.childNodes);
                 current.markup = markup;
                 return;
             }
             if (node && current.node) {
-                const { scrollLeft, scrollTop } = current.node;
-                const focused = document.activeElement === current.node;
+                const previous = scrollTarget(current.node);
+                const upcoming = scrollTarget(node);
+                const { scrollLeft, scrollTop } = previous;
+                const focused = document.activeElement === previous;
                 current.node.replaceWith(node);
                 restoreScroll.push(() => {
-                    node.scrollLeft = scrollLeft;
-                    node.scrollTop = scrollTop;
-                    if (focused) node.focus({ preventScroll: true });
+                    upcoming.scrollLeft = scrollLeft;
+                    upcoming.scrollTop = scrollTop;
+                    if (focused) upcoming.focus({ preventScroll: true });
                 });
             } else if (node) {
                 const following = regions.slice(index + 1).find(region => region.node);
@@ -158,7 +166,9 @@ document.addEventListener("DOMContentLoaded", async () => {
                 const response = await fetch("/remote/state", { signal: AbortSignal.timeout?.(2000) });
                 if (response.ok) {
                     const state = await response.json();
-                    changed = state.mode !== board.dataset.displayMode || state.start !== board.dataset.displayStart;
+                    const household = state.household?.sidebar ? state.household.version : undefined;
+                    changed = state.mode !== board.dataset.displayMode || state.start !== board.dataset.displayStart ||
+                        household !== board.dataset.householdVersion;
                 }
             } catch {
                 // The regular display refresh still runs if the remote is unavailable.

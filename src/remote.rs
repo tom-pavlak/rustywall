@@ -22,7 +22,7 @@ use crate::{
     appearance::DisplayMode,
     brand_file,
     calendar::{DAYS_PER_WEEK, WINDOW_DAYS, week_start},
-    lato_font, settings,
+    chores, lato_font, settings,
 };
 
 const NAV_LIMIT: i8 = 4;
@@ -71,6 +71,7 @@ impl Navigation {
             current: shift == 0,
             previous: shift > -NAV_LIMIT,
             next: shift < NAV_LIMIT,
+            household: None,
         }
     }
 }
@@ -95,6 +96,15 @@ pub struct Snapshot {
     current: bool,
     previous: bool,
     next: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub household: Option<HouseholdStatus>,
+}
+
+#[derive(Serialize)]
+pub struct HouseholdStatus {
+    pub version: String,
+    pub sidebar: bool,
+    pub rewards: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -119,6 +129,9 @@ pub fn routes() -> Router<DisplayState> {
         .route("/remote", get(page))
         .route("/remote/", get(page))
         .route("/remote/state", get(state).post(command))
+        .route("/remote/chores", get(chore_state).post(chore_command))
+        .route("/remote/rewards", get(rewards_state).post(rewards_command))
+        .merge(crate::household::routes().layer(DefaultBodyLimit::max(8192)))
         .route(
             "/remote/style.css",
             get(|| async {
@@ -126,6 +139,8 @@ pub fn routes() -> Router<DisplayState> {
                     "text/css; charset=utf-8",
                     concat!(
                         include_str!("../style/interface.css"),
+                        include_str!("../style/settings.css"),
+                        include_str!("../style/chores.css"),
                         include_str!("../style/remote.css")
                     )
                     .as_bytes(),
@@ -137,7 +152,16 @@ pub fn routes() -> Router<DisplayState> {
             get(|| async {
                 asset(
                     "text/javascript; charset=utf-8",
-                    include_bytes!("app/remote.js"),
+                    concat!(
+                        include_str!("app/remote-chores.js"),
+                        "\n",
+                        include_str!("app/remote-rewards.js"),
+                        "\n",
+                        include_str!("app/remote-household.js"),
+                        "\n",
+                        include_str!("app/remote.js")
+                    )
+                    .as_bytes(),
                 )
             }),
         )
@@ -171,8 +195,52 @@ pub fn routes() -> Router<DisplayState> {
                 )
             }),
         )
-        .layer(DefaultBodyLimit::max(128))
+        .layer(DefaultBodyLimit::max(256))
         .route_layer(middleware::from_fn(protect))
+}
+
+async fn rewards_state(State(state): State<DisplayState>) -> Response {
+    let runtime = state.runtime.lock().await;
+    match runtime
+        .store
+        .chores
+        .data
+        .rewards_view(Local::now().date_naive())
+    {
+        Some(view) => ([(CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn rewards_command(
+    State(state): State<DisplayState>,
+    Form(command): Form<crate::rewards::Command>,
+) -> Response {
+    let result = tokio::spawn(async move {
+        let mut runtime = state.runtime.lock().await;
+        let now = Local::now();
+        let mut store = (*runtime.store.chores).clone();
+        let (status, message) = match store.data.reward_command(command, now.to_utc()) {
+            Ok(changed) => {
+                if changed && runtime.save_chores(store).await.is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                (StatusCode::OK, None)
+            }
+            Err(message) => (StatusCode::CONFLICT, Some(message)),
+        };
+        (
+            status,
+            [(CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "message": message,
+                "view": runtime.store.chores.data.rewards_view(now.date_naive()),
+            })),
+        )
+            .into_response()
+    })
+    .await;
+    result.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn asset(mime: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
@@ -239,7 +307,7 @@ pub(super) fn matches_origin(
     })
 }
 
-async fn protect(request: Request, next: Next) -> Response {
+pub(crate) async fn protect(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let Some((scheme, host)) = allowed_origin(headers) else {
         return StatusCode::FORBIDDEN.into_response();
@@ -271,7 +339,7 @@ async fn page() -> impl IntoResponse {
             (CACHE_CONTROL, "no-store"),
             (
                 axum::http::header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
             ),
         ],
         Html(app::remote::page().to_html()),
@@ -312,4 +380,41 @@ async fn command(State(state): State<DisplayState>, Form(command): Form<Command>
         Ok(Err((status, _))) => status.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+async fn chore_state(State(state): State<DisplayState>) -> Response {
+    let runtime = state.runtime.lock().await;
+    match runtime.store.chores.data.view(Local::now().date_naive()) {
+        Some(view) => ([(CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn chore_command(
+    State(state): State<DisplayState>,
+    Form(command): Form<chores::Command>,
+) -> Response {
+    // Keep an accepted occurrence edit and its ledger entry together even if a client disconnects.
+    let result = tokio::spawn(async move {
+        let mut runtime = state.runtime.lock().await;
+        let now = Local::now();
+        let mut store = (*runtime.store.chores).clone();
+        if let Err(message) = store.data.act(command, now) {
+            return (StatusCode::CONFLICT, [(CACHE_CONTROL, "no-store")], Json(serde_json::json!({
+                "message": message, "household": runtime.store.chores.data.view(now.date_naive()),
+            }))).into_response();
+        }
+        if runtime.save_chores(store).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        (
+            [(CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "household": runtime.store.chores.data.view(now.date_naive()),
+            })),
+        )
+            .into_response()
+    })
+    .await;
+    result.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

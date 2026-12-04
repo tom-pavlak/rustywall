@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::Arc};
 
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
@@ -29,14 +29,13 @@ pub struct Config {
     pub typography: appearance::Typography,
     pub calendar_accent: Option<CalendarColor>,
     pub show_calendar_legend: bool,
+    pub show_wall_version: bool,
     pub legend_mode: LegendMode,
     pub legend_entries: Vec<LegendEntry>,
     pub sidebar: Sidebar,
     pub weather: Weather,
 }
 
-pub const SIDEBAR_MIN_WIDTH: u8 = 15;
-pub const SIDEBAR_MAX_WIDTH: u8 = 35;
 // Even on the last day of the current week, the grid has this many future days.
 pub const SIDEBAR_MAX_LOOKAHEAD: u8 = (WINDOW_DAYS as usize - DAYS_PER_WEEK) as u8;
 
@@ -53,6 +52,8 @@ pub enum SidebarOrder {
 pub struct SidebarModules {
     pub today: bool,
     pub upcoming: bool,
+    pub chores: bool,
+    pub rewards: bool,
 }
 
 impl SidebarModules {
@@ -65,7 +66,6 @@ impl SidebarModules {
 pub struct Sidebar {
     pub calendar: SidebarModules,
     pub agenda: SidebarModules,
-    pub width: u8,
     pub order: SidebarOrder,
     pub lookahead: u8,
     pub show_elapsed: bool,
@@ -76,7 +76,6 @@ impl Default for Sidebar {
         Self {
             calendar: SidebarModules::default(),
             agenda: SidebarModules::default(),
-            width: 20,
             order: SidebarOrder::TodayFirst,
             lookahead: 7,
             show_elapsed: true,
@@ -93,8 +92,15 @@ impl Sidebar {
     }
 
     fn bounded(mut self) -> Self {
-        self.width = self.width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         self.lookahead = self.lookahead.clamp(1, SIDEBAR_MAX_LOOKAHEAD);
+        self
+    }
+
+    fn with_legacy_chores(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.calendar.chores = true;
+            self.agenda.chores = true;
+        }
         self
     }
 }
@@ -111,7 +117,8 @@ enum StoredSidebar {
 struct LegacySidebar {
     today: bool,
     upcoming: bool,
-    width: u8,
+    #[serde(rename = "width", skip_serializing)]
+    _width: Option<u8>,
     order: SidebarOrder,
     lookahead: u8,
     show_elapsed: bool,
@@ -123,7 +130,7 @@ impl Default for LegacySidebar {
         Self {
             today: false,
             upcoming: false,
-            width: sidebar.width,
+            _width: None,
             order: sidebar.order,
             lookahead: sidebar.lookahead,
             show_elapsed: sidebar.show_elapsed,
@@ -132,14 +139,18 @@ impl Default for LegacySidebar {
 }
 
 impl LegacySidebar {
-    fn migrate(self) -> Sidebar {
+    fn migrate(self, chores: bool) -> Sidebar {
         Sidebar {
             calendar: SidebarModules {
                 today: self.today,
                 upcoming: self.upcoming,
+                chores,
+                rewards: false,
             },
-            agenda: SidebarModules::default(),
-            width: self.width,
+            agenda: SidebarModules {
+                chores,
+                ..SidebarModules::default()
+            },
             order: self.order,
             lookahead: self.lookahead,
             show_elapsed: self.show_elapsed,
@@ -332,6 +343,7 @@ impl Config {
             typography: appearance::Typography::default(),
             calendar_accent: None,
             show_calendar_legend: false,
+            show_wall_version: false,
             legend_mode: LegendMode::default(),
             legend_entries: Vec::new(),
             sidebar: Sidebar::default(),
@@ -356,6 +368,7 @@ impl Config {
                 .as_ref()
                 .map(|color| color.as_str().to_owned()),
             show_calendar_legend: self.show_calendar_legend,
+            show_wall_version: self.show_wall_version,
             location: self
                 .weather
                 .location
@@ -474,6 +487,8 @@ struct Overrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     show_calendar_legend: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    show_wall_version: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     legend_mode: Option<LegendMode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     legend_entries: Vec<LegendEntry>,
@@ -485,6 +500,7 @@ struct Overrides {
 
 #[derive(Clone)]
 pub struct Store {
+    pub chores: Arc<crate::chores::Store>,
     path: PathBuf,
     defaults: Config,
     saved: Overrides,
@@ -498,7 +514,9 @@ impl Store {
 
     pub fn open(path: PathBuf, defaults: Config) -> io::Result<Self> {
         let saved = config_file::read(&path)?;
+        let chores = crate::chores::Store::open(path.with_file_name("rustywall-chores.json"))?;
         Ok(Self {
+            chores: Arc::new(chores),
             path,
             defaults,
             saved,
@@ -545,6 +563,10 @@ impl Store {
                 .saved
                 .show_calendar_legend
                 .unwrap_or(self.defaults.show_calendar_legend),
+            show_wall_version: self
+                .saved
+                .show_wall_version
+                .unwrap_or(self.defaults.show_wall_version),
             legend_entries: self.saved.legend_entries.clone(),
             legend_mode: self.saved.legend_mode.unwrap_or(self.defaults.legend_mode),
             sidebar: self.sidebar(),
@@ -559,8 +581,13 @@ impl Store {
     fn sidebar(&self) -> Sidebar {
         match self.saved.sidebar {
             Some(StoredSidebar::PerView(sidebar)) => sidebar,
-            Some(StoredSidebar::Legacy(sidebar)) => sidebar.migrate(),
-            None => self.defaults.sidebar,
+            Some(StoredSidebar::Legacy(sidebar)) => {
+                sidebar.migrate(self.chores.data.legacy_sidebar)
+            }
+            None => self
+                .defaults
+                .sidebar
+                .with_legacy_chores(self.chores.data.legacy_sidebar),
         }
         .bounded()
     }
@@ -590,7 +617,9 @@ impl Store {
 
     pub fn save(&mut self, change: Change) -> io::Result<()> {
         let mut updated = self.saved.clone();
-        if matches!(updated.sidebar, Some(StoredSidebar::Legacy(_))) {
+        if matches!(updated.sidebar, Some(StoredSidebar::Legacy(_)))
+            || (updated.sidebar.is_none() && self.chores.data.legacy_sidebar)
+        {
             updated.sidebar = Some(StoredSidebar::PerView(self.sidebar()));
         }
         match change {
@@ -707,6 +736,7 @@ impl Store {
                 lighting,
                 calendar_accent,
                 show_calendar_legend,
+                show_wall_version,
                 legend_mode,
                 legend_entries,
             } => {
@@ -717,6 +747,7 @@ impl Store {
                     updated.calendar_accent = accent;
                 }
                 updated.show_calendar_legend = Some(show_calendar_legend);
+                updated.show_wall_version = Some(show_wall_version);
                 updated.legend_mode = legend_mode.or(updated.legend_mode);
                 if let Some(entries) = legend_entries {
                     updated.legend_entries = entries;
@@ -765,6 +796,7 @@ pub enum Change {
         lighting: Option<appearance::Lighting>,
         calendar_accent: Option<Option<CalendarColor>>,
         show_calendar_legend: bool,
+        show_wall_version: bool,
         legend_mode: Option<LegendMode>,
         legend_entries: Option<Vec<LegendEntry>>,
     },
@@ -793,6 +825,7 @@ pub enum Section {
     Sidebar,
     Weather,
     Countdowns,
+    Household,
 }
 
 impl Section {
@@ -808,6 +841,7 @@ impl Section {
             Self::DisplayNames => "/settings?saved=displaynames#display-names",
             Self::Sidebar => "/settings?saved=sidebar#sidebar",
             Self::Weather => "/settings?saved=weather#weather",
+            Self::Household => "/settings?saved=household#household",
             Self::Countdowns => "/settings?saved=countdowns#countdowns",
         }
     }
@@ -867,6 +901,7 @@ pub struct Form {
     pub use_custom_calendar_accent: Option<String>,
     pub calendar_accent: Option<String>,
     pub show_calendar_legend: Option<String>,
+    pub show_wall_version: Option<String>,
     pub legend_mode: Option<LegendMode>,
     pub legend_entries: Option<String>,
     pub font_header: Option<u8>,
@@ -877,9 +912,12 @@ pub struct Form {
     pub wrap_event_titles: Option<String>,
     pub sidebar_today: Option<String>,
     pub sidebar_upcoming: Option<String>,
+    pub sidebar_calendar_chores: Option<String>,
+    pub sidebar_calendar_rewards: Option<String>,
     pub sidebar_agenda_today: Option<String>,
     pub sidebar_agenda_upcoming: Option<String>,
-    pub sidebar_width: Option<u8>,
+    pub sidebar_agenda_chores: Option<String>,
+    pub sidebar_agenda_rewards: Option<String>,
     pub sidebar_order: Option<SidebarOrder>,
     pub sidebar_lookahead: Option<u8>,
     pub sidebar_show_elapsed: Option<String>,
@@ -1021,6 +1059,7 @@ impl Form {
             }
             Section::Meals => Ok(Change::Meals(self.meal_change()?)),
             Section::DisplayNames => Ok(Change::DisplayNames(self.display_names.change()?)),
+            Section::Household => Err("Use Household & Chores settings to edit the household."),
             Section::Countdowns => Err("Use Countdown settings to edit countdowns."),
             Section::Google => {
                 if self.disconnect_google.is_some() {
@@ -1055,6 +1094,7 @@ impl Form {
                 lighting: self.lighting,
                 calendar_accent: self.calendar_accent()?,
                 show_calendar_legend: self.show_calendar_legend.is_some(),
+                show_wall_version: self.show_wall_version.is_some(),
                 legend_mode: self.legend_mode,
                 legend_entries: self.legend_entries()?,
             }),
@@ -1075,10 +1115,6 @@ impl Form {
                 wrap_event_titles: self.wrap_event_titles.is_some(),
             }),
             Section::Sidebar => {
-                let width = self
-                    .sidebar_width
-                    .filter(|width| (SIDEBAR_MIN_WIDTH..=SIDEBAR_MAX_WIDTH).contains(width))
-                    .ok_or("Enter a sidebar width from 15% to 35%.")?;
                 let lookahead = self
                     .sidebar_lookahead
                     .filter(|days| (1..=SIDEBAR_MAX_LOOKAHEAD).contains(days))
@@ -1087,12 +1123,15 @@ impl Form {
                     calendar: SidebarModules {
                         today: self.sidebar_today.is_some(),
                         upcoming: self.sidebar_upcoming.is_some(),
+                        chores: self.sidebar_calendar_chores.is_some(),
+                        rewards: self.sidebar_calendar_rewards.is_some(),
                     },
                     agenda: SidebarModules {
                         today: self.sidebar_agenda_today.is_some(),
                         upcoming: self.sidebar_agenda_upcoming.is_some(),
+                        chores: self.sidebar_agenda_chores.is_some(),
+                        rewards: self.sidebar_agenda_rewards.is_some(),
                     },
-                    width,
                     order: self.sidebar_order.unwrap_or_default(),
                     lookahead,
                     show_elapsed: self.sidebar_show_elapsed.is_some(),
@@ -1188,6 +1227,22 @@ mod tests {
     fn migrates_legacy_sidebar_visibility_without_reviving_disabled_modules() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rustywall-settings.json");
+        let chore_path = dir.path().join("rustywall-chores.json");
+        std::fs::write(
+            &chore_path,
+            r#"{"enabled":true,"stars":true,"sidebar":true}"#,
+        )
+        .unwrap();
+
+        let untouched = Store::open(path.clone(), Config::default())
+            .unwrap()
+            .config()
+            .sidebar;
+        assert!(untouched.calendar.chores && untouched.agenda.chores);
+        assert!(
+            !untouched.calendar.has_calendar_modules() && !untouched.agenda.has_calendar_modules()
+        );
+
         std::fs::write(&path, r#"{"sidebar":{"today":true,"upcoming":true,"width":27,"order":"upcoming_first","lookahead":12,"show_elapsed":false}}"#).unwrap();
         let mut store = Store::open(path.clone(), Config::default()).unwrap();
         let migrated = store.config().sidebar;
@@ -1197,9 +1252,13 @@ mod tests {
                 calendar: SidebarModules {
                     today: true,
                     upcoming: true,
+                    chores: true,
+                    rewards: false,
                 },
-                agenda: SidebarModules::default(),
-                width: 27,
+                agenda: SidebarModules {
+                    chores: true,
+                    ..SidebarModules::default()
+                },
                 order: SidebarOrder::UpcomingFirst,
                 lookahead: 12,
                 show_elapsed: false,
@@ -1220,12 +1279,21 @@ mod tests {
             agenda: SidebarModules {
                 today: true,
                 upcoming: true,
+                chores: false,
+                rewards: false,
             },
             ..migrated
         };
         store.save(Change::Sidebar(custom)).unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["sidebar"].get("width").is_none());
+        saved["sidebar"]["width"] = serde_json::json!(28);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
         let reopened = Store::open(path, Config::default()).unwrap();
         assert_eq!(reopened.config().sidebar, custom);
+        assert!(reopened.chores.data.enabled && reopened.chores.data.stars);
+        assert!(reopened.chores.data.legacy_sidebar);
     }
 
     #[test]

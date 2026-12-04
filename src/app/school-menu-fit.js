@@ -1,26 +1,20 @@
-function fitSchoolMenus(board, footer, signal) {
-    if (!footer?.querySelector(".school-menu-week")) return;
-    const header = board.querySelector(".board-header");
-    const calendar = board.querySelector(".calendar-viewport");
-    const grid = calendar?.querySelector(".calendar-grid");
+function fitSchoolMenus(layout, calendar, signal) {
+    const footer = layout.querySelector(".school-meals");
+    if (!footer) return;
+    const grid = calendar.querySelector(".calendar-grid");
     const content = footer.querySelector(".school-menu-content");
-    const alignWithCalendar = grid && !board.classList.contains("board-with-sidebar");
-    const week = calendar?.querySelector(".week");
-    const calendarWeekdays = calendar?.querySelector(".weekdays");
+    const week = grid.querySelector(".week");
+    const calendarWeekdays = grid.querySelector(".weekdays");
     const weekdays = footer.querySelector(".school-menu-weekdays");
     const schools = Array.from(footer.querySelectorAll(".school-menu-school"));
     const notice = footer.querySelector(".school-menu-overflow");
 
     function fit() {
         footer.hidden = false;
-        const boardStyle = getComputedStyle(board);
-        const height = board.clientHeight - parseFloat(boardStyle.paddingTop) - parseFloat(boardStyle.paddingBottom);
-        const gap = parseFloat(boardStyle.rowGap);
-        const remaining = height - header.offsetHeight - 2 * gap;
+        const remaining = layout.clientHeight - parseFloat(getComputedStyle(layout).rowGap);
 
-        const agendaMinimum = Math.max(0, remaining) * 0.65;
         if (!weekdays) {
-            const contentMinimum = grid ? Math.min(240, Math.max(0, remaining) / 2) : agendaMinimum;
+            const contentMinimum = Math.min(240, Math.max(0, remaining) / 2);
             footer.style.maxBlockSize = `${Math.max(0, remaining - contentMinimum)}px`;
             const scrolls = footer.scrollHeight > footer.clientHeight;
             footer.classList.toggle("school-meals-scroll", scrolls);
@@ -31,9 +25,7 @@ function fitSchoolMenus(board, footer, signal) {
 
         weekdays.hidden = false;
         for (const school of schools) school.hidden = false;
-        const contentMinimum = grid
-            ? Math.max(240, parseFloat(getComputedStyle(week).minBlockSize) + calendarWeekdays.offsetHeight + 2)
-            : agendaMinimum;
+        const contentMinimum = Math.max(240, parseFloat(getComputedStyle(week).minBlockSize) + calendarWeekdays.offsetHeight + 2);
         const footerStyle = getComputedStyle(footer);
         const available = Math.min(parseFloat(footerStyle.maxBlockSize), remaining - contentMinimum);
         const rowGap = parseFloat(getComputedStyle(content).rowGap);
@@ -67,19 +59,14 @@ function fitSchoolMenus(board, footer, signal) {
         content.style.transform = offset ? `translateX(${-offset}px)` : "";
     }
 
-    function layout() {
-        if (alignWithCalendar) {
-            // Follow the rendered grid when the viewport scrolls or gains a scrollbar.
-            content.style.setProperty("--school-grid-width", `${grid.getBoundingClientRect().width}px`);
-        } else {
-            content.style.removeProperty("--school-grid-width");
-            content.style.transform = "";
-        }
-        if (grid) content.style.setProperty("--school-menu-day-gutter", getComputedStyle(grid).getPropertyValue("--day-gutter"));
+    function resize() {
+        // Follow the rendered columns, including when the viewport gains a scrollbar.
+        content.style.setProperty("--school-grid-width", `${grid.getBoundingClientRect().width}px`);
+        content.style.setProperty("--school-menu-day-gutter", getComputedStyle(grid).getPropertyValue("--day-gutter"));
         fit();
-        if (alignWithCalendar) syncScroll();
+        syncScroll();
     }
 
-    if (alignWithCalendar) calendar.addEventListener("scroll", syncScroll, { passive: true, signal });
-    observeDisplayLayout(layout, grid ? [board, header, grid] : [board, header], signal);
+    calendar.addEventListener("scroll", syncScroll, { passive: true, signal });
+    observeDisplayLayout(resize, [layout, grid], signal);
 }
