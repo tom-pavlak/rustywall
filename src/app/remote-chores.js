@@ -24,7 +24,11 @@ function memberPicker(people, select) {
         if (!target) return;
         const id = target.dataset.member;
         select(id);
-        [...people.children].find(button => button.dataset.member === id)?.focus({ preventScroll: true });
+        for (const button of people.children) {
+            const selected = button.dataset.member === id;
+            button.setAttribute("aria-pressed", String(selected));
+            if (selected) button.focus({ preventScroll: true });
+        }
     });
 
     return (members, selected) => {
@@ -48,6 +52,7 @@ function memberPicker(people, select) {
 
 const remoteMembers = (() => {
     const people = document.querySelector("[data-members]");
+    if (!people) return;
     let selected;
     let onSelect;
     try { selected = localStorage.getItem("rustywall-member"); } catch { /* Private mode. */ }
@@ -60,6 +65,9 @@ const remoteMembers = (() => {
 
     return {
         get selected() { return selected; },
+        member(members) {
+            return members?.find(person => person.id === selected);
+        },
         mount(screen) {
             screen.querySelector("[data-members-after]").after(people);
         },
@@ -72,9 +80,71 @@ const remoteMembers = (() => {
     };
 })();
 
+function choreAction(entry, kind, label, className, actionable) {
+    const button = remoteElement("button", className, label);
+    button.type = "button";
+    if (label) button.setAttribute("aria-label", `${label} ${entry.title}`);
+    button.dataset.choreAction = kind;
+    button.dataset.occurrence = entry.id;
+    button.dataset.version = entry.version;
+    button.disabled = !actionable;
+    return button;
+}
+
+function choreRow(entry, extra, actionable) {
+    const row = remoteElement("li", "remote-chore-row");
+    const title = remoteElement("span", "remote-chore-title", entry.title);
+    if (extra) {
+        const text = remoteElement("div", "remote-chore-text");
+        text.append(title);
+        if (entry.stars) text.append(remoteStars(entry.stars, true));
+        const repeat = { daily: "Daily", weekly: "Weekly", selected: "Selected days" }[entry.repeat];
+        if (repeat) text.append(remoteElement("small", "remote-chore-repeat", repeat));
+        row.append(text, choreAction(entry, "claim", "Claim", "remote-chore-action", actionable));
+        return row;
+    }
+
+    const toggle = choreAction(entry, entry.done ? "undo" : "complete", undefined, "remote-chore-toggle", actionable);
+    toggle.setAttribute("aria-pressed", String(entry.done));
+    const mark = remoteElement("span", "chore-check");
+    mark.setAttribute("aria-hidden", "true");
+    mark.toggleAttribute("data-done", entry.done);
+    title.classList.toggle("chore-title-done", entry.done);
+    const text = remoteElement("span", "remote-chore-text");
+    text.append(title);
+    if (!entry.done && entry.stars) text.append(remoteStars(entry.stars, true));
+    toggle.append(mark, text);
+    row.append(toggle);
+    if (!entry.done && entry.claimed) row.append(choreAction(entry, "release", "Release", "remote-chore-release", actionable));
+    return row;
+}
+
+function choreList(entries, extra, actionable) {
+    const rows = remoteElement("ul", "remote-chore-list");
+    for (const entry of entries) rows.append(choreRow(entry, extra, actionable));
+    return rows;
+}
+
+function choreFields(button, member) {
+    return {
+        action: button.dataset.choreAction,
+        member,
+        occurrence: button.dataset.occurrence,
+        version: button.dataset.version,
+    };
+}
+
+function householdMemberPrompt(screen) {
+    return screen.querySelector("[data-manage]")
+        ? "Add a household member in Manage to get started."
+        : "Add a household member from the phone remote to get started.";
+}
+
 const choresScreen = (() => {
     const screen = document.querySelector("[data-chores-screen]");
+    if (!screen) return;
     const viewport = screen.closest(".remote-content");
+    const sharedMembers = Boolean(screen.closest("[data-shared-members]"));
     const mineCard = screen.querySelector("[data-mine-card]");
     const availableCard = screen.querySelector("[data-available-card]");
     const progressLabel = screen.querySelector("[data-progress-label]");
@@ -84,57 +154,13 @@ const choresScreen = (() => {
     let household;
     let actionable = false;
 
-    function action(entry, kind, label, className) {
-        const button = remoteElement("button", className, label);
-        button.type = "button";
-        if (label) button.setAttribute("aria-label", `${label} ${entry.title}`);
-        button.dataset.choreAction = kind;
-        button.dataset.occurrence = entry.id;
-        button.dataset.version = entry.version;
-        button.disabled = !actionable;
-        return button;
-    }
-
-    function row(entry, extra) {
-        const row = remoteElement("li", "remote-chore-row");
-        const title = remoteElement("span", "remote-chore-title", entry.title);
-        if (extra) {
-            const text = remoteElement("div", "remote-chore-text");
-            text.append(title);
-            if (entry.stars) text.append(remoteStars(entry.stars, true));
-            const repeat = { daily: "Daily", weekly: "Weekly", selected: "Selected days" }[entry.repeat];
-            if (repeat) text.append(remoteElement("small", "remote-chore-repeat", repeat));
-            row.append(text, action(entry, "claim", "Claim", "remote-chore-action"));
-            return row;
-        }
-
-        const toggle = action(entry, entry.done ? "undo" : "complete", undefined, "remote-chore-toggle");
-        toggle.setAttribute("aria-pressed", String(entry.done));
-        const mark = remoteElement("span", "chore-check");
-        mark.setAttribute("aria-hidden", "true");
-        mark.toggleAttribute("data-done", entry.done);
-        title.classList.toggle("chore-title-done", entry.done);
-        const text = remoteElement("span", "remote-chore-text");
-        text.append(title);
-        if (!entry.done && entry.stars) text.append(remoteStars(entry.stars, true));
-        toggle.append(mark, text);
-        row.append(toggle);
-        if (!entry.done && entry.claimed) row.append(action(entry, "release", "Release", "remote-chore-release"));
-        return row;
-    }
-
-    function list(entries, extra) {
-        const rows = remoteElement("ul", "remote-chore-list");
-        for (const entry of entries) rows.append(row(entry, extra));
-        return rows;
-    }
-
     function render() {
-        const member = remoteMembers.show(household?.members, render);
+        const member = sharedMembers ? remoteMembers.member(household?.members)
+            : remoteMembers.show(household?.members, render);
         loading.hidden = Boolean(member);
         mineCard.hidden = availableCard.hidden = !member;
         if (!member) {
-            loading.textContent = household ? "Add a household member in Manage to get started." : "Loading chores…";
+            loading.textContent = household ? householdMemberPrompt(screen) : "Loading chores…";
             mine.replaceChildren();
             available.replaceChildren();
             return;
@@ -151,13 +177,13 @@ const choresScreen = (() => {
             const group = items.filter(matches);
             if (group.length) {
                 const section = remoteElement("section", "remote-chore-group");
-                section.append(remoteElement("h3", "", label), list(group, false));
+                section.append(remoteElement(sharedMembers ? "h4" : "h3", "", label), choreList(group, false, actionable));
                 mine.append(section);
             }
         }
         if (!items.length) mine.append(remoteElement("p", "remote-chore-empty", "No chores assigned."));
         const extras = household.entries.filter(entry => entry.owner === null);
-        available.replaceChildren(extras.length ? list(extras, true)
+        available.replaceChildren(extras.length ? choreList(extras, true, actionable)
             : remoteElement("p", "remote-chore-empty", "No chores available to claim."));
     }
 
@@ -169,7 +195,7 @@ const choresScreen = (() => {
             if (household?.version === view?.version) return;
             const scroll = viewport.scrollTop;
             household = view;
-            if (screen.querySelector("[data-members]")) render();
+            if (sharedMembers || screen.querySelector("[data-members]")) render();
             viewport.scrollTop = scroll;
         },
         allowActions(allowed) {

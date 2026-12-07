@@ -13,6 +13,23 @@ pub(super) fn panel(
     now: DateTime<Local>,
     unit: TemperatureUnit,
 ) -> Option<impl IntoView + use<>> {
+    weather_panel(snapshot, now, unit, false)
+}
+
+pub(super) fn compact_panel(
+    snapshot: &Snapshot,
+    now: DateTime<Local>,
+    unit: TemperatureUnit,
+) -> Option<impl IntoView + use<>> {
+    weather_panel(snapshot, now, unit, true)
+}
+
+fn weather_panel(
+    snapshot: &Snapshot,
+    now: DateTime<Local>,
+    unit: TemperatureUnit,
+    compact: bool,
+) -> Option<impl IntoView + use<>> {
     let fixture;
     let (forecast, note) = match snapshot {
         Snapshot::Unavailable | Snapshot::Loading | Snapshot::Failed(_) => return None,
@@ -28,7 +45,7 @@ pub(super) fn panel(
     let now = now.with_timezone(&Utc);
     let current = forecast.current(now);
     let detail = note.map(str::to_owned).or_else(|| {
-        let reading = current.as_ref()?;
+        let reading = current.as_ref().filter(|_| !compact)?;
         reading
             .feels_like
             .map(|temperature| format!("Feels like {}°", unit.value(temperature)))
@@ -50,16 +67,21 @@ pub(super) fn panel(
         .days
         .iter()
         .filter(|day| day.date > today)
-        .take(5)
+        .take(if compact { 0 } else { 5 })
         .collect();
     if current.is_none() && today_range.is_none() && days.is_empty() {
         return None;
     }
 
+    let current_icon = compact
+        .then(|| current.as_ref()?.condition.map(Sky::from_summary))
+        .flatten();
+
     Some(view! {
         <section class="weather" aria-label="Weather">
             {(current.is_some() || detail.is_some() || today_range.is_some() || credit.is_some()).then(|| view! {
                 <div class="weather-current">
+                    {current_icon.and_then(icon)}
                     {current.as_ref().map(|reading| view! {
                         <strong class="weather-reading">{format!("{}°{}", unit.value(reading.temperature), match unit {
                             TemperatureUnit::Fahrenheit => "F",
@@ -67,7 +89,7 @@ pub(super) fn panel(
                         })}</strong>
                     })}
                     <div class="weather-current-detail">
-                        {current.map(|reading| {
+                        {current.as_ref().map(|reading| {
                             let summary = reading.condition.unwrap_or("Conditions unavailable");
                             let summary = summary.to_owned();
                             let title = summary.clone();

@@ -22,7 +22,7 @@ mod weather;
 use std::{net::Ipv4Addr, sync::Arc};
 
 use axum::{
-    Form, Router,
+    Form, Json, Router,
     extract::{Path, Query, Request, State},
     http::{
         HeaderMap, StatusCode,
@@ -234,12 +234,16 @@ async fn main() -> std::io::Result<()> {
     println!("RustyWall is listening at http://{address}");
     println!("Settings are at http://{address}/settings");
     println!("The remote is at http://{address}/remote");
+    println!("Tablet mode is at http://{address}/tablet");
     axum::serve(listener, app).await
 }
 
 fn router(state: DisplayState) -> Router {
     with_static_assets(Router::new())
         .route("/", get(home))
+        .route("/tablet", get(tablet))
+        .route("/tablet/", get(tablet))
+        .route("/tablet/household", get(tablet_household))
         .route("/settings", get(settings))
         .route(
             "/settings/chores",
@@ -279,6 +283,24 @@ fn with_static_assets<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Ro
         .route("/style.css", get(stylesheet))
         .route("/settings/style.css", get(settings_stylesheet))
         .route("/display.js", get(display_script))
+        .route(
+            "/tablet/style.css",
+            get(|| async {
+                (
+                    [(CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../style/tablet.css"),
+                )
+            }),
+        )
+        .route(
+            "/tablet/app.js",
+            get(|| async {
+                (
+                    [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    app::tablet::SCRIPT,
+                )
+            }),
+        )
         .route("/fonts/lato/{face}", get(lato_font))
         .route("/scenery/{season}", get(scenery))
         .route("/favicon.ico", get(|| async { brand_file("favicon.ico") }))
@@ -289,6 +311,41 @@ fn with_static_assets<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Ro
 }
 
 async fn home(State(state): State<DisplayState>) -> impl IntoResponse {
+    render_display(state, None).await
+}
+
+async fn tablet(
+    State(state): State<DisplayState>,
+    Query(navigation): Query<app::tablet::Navigation>,
+) -> impl IntoResponse {
+    render_display(state, Some(navigation)).await
+}
+
+#[derive(serde::Serialize)]
+struct TabletHousehold {
+    chores: chores::View,
+    rewards: Option<rewards::View>,
+}
+
+async fn tablet_household(State(state): State<DisplayState>) -> Response {
+    let runtime = state.runtime.lock().await;
+    let household = &runtime.store.chores.data;
+    let today = Local::now().date_naive();
+    let Some(chores) = household.view(today) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let snapshot = TabletHousehold {
+        chores,
+        rewards: household.rewards_view(today),
+    };
+    drop(runtime);
+    ([(CACHE_CONTROL, "no-store")], Json(snapshot)).into_response()
+}
+
+async fn render_display(
+    state: DisplayState,
+    tablet: Option<app::tablet::Navigation>,
+) -> impl IntoResponse {
     let now = Local::now();
     let (
         sources,
@@ -310,7 +367,9 @@ async fn home(State(state): State<DisplayState>) -> impl IntoResponse {
             runtime.calendars.snapshots(&runtime.config),
             runtime.weather.borrow().clone(),
             runtime.config.appearance(),
-            runtime.display_snapshot(now.date_naive()).anchor,
+            tablet
+                .is_none()
+                .then(|| runtime.display_snapshot(now.date_naive()).anchor),
             runtime.config.weather.temperature_unit,
             runtime.config.sidebar,
             runtime.config.wrap_event_titles,
@@ -330,26 +389,28 @@ async fn home(State(state): State<DisplayState>) -> impl IntoResponse {
     });
     #[cfg(not(feature = "google-validation"))]
     let colors: Option<app::DayColors> = None;
-    let html = app::page(
-        &sources,
-        now,
-        anchor,
-        (&weather, temperature_unit),
+    let menus = meals::Menus {
+        schools: &schools,
+        calendars: &sources,
+        feeds: &meal_sources,
+    };
+    let display = app::DisplayData {
+        sources: &sources,
+        forecast: (&weather, temperature_unit),
         appearance,
         sidebar,
         wrap_event_titles,
-        &selections,
-        colors.as_ref(),
-        &meals::Menus {
-            schools: &schools,
-            calendars: &sources,
-            feeds: &meal_sources,
-        },
-        &display_names,
-        legend_entries.as_deref(),
-        &chores.data,
-    )
-    .to_html();
+        selections: &selections,
+        colors: colors.as_ref(),
+        meals: &menus,
+        names: &display_names,
+        custom_legend: legend_entries.as_deref(),
+        household: &chores.data,
+    };
+    let html = match tablet {
+        Some(navigation) => app::tablet::page(display, now, navigation).to_html(),
+        None => app::page(display, now, anchor.unwrap_or_else(|| now.date_naive())).to_html(),
+    };
     ([(CACHE_CONTROL, "no-store")], Html(html))
 }
 
@@ -1024,6 +1085,15 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         let wall = html(request(&app, "/", None).await).await;
         assert!(wall.split_once("</header>").unwrap().0.contains("Game day"));
+        let tablet = html(request(&app, "/tablet", None).await).await;
+        assert!(
+            tablet
+                .split_once("</header>")
+                .unwrap()
+                .0
+                .contains("Game day")
+        );
+        assert!(tablet.contains("Basketball 🏀"));
         drop(app);
 
         let app = open(&[("case-variant", VARIANT, today)]);
@@ -1637,6 +1707,87 @@ mod tests {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         serde_json::from_str(&html(response).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tablet_browses_independently_with_shared_household_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut defaults = settings::Config::default();
+        defaults.weather.mode = settings::WeatherMode::Fixture;
+        let store = settings::Store::open(dir.path().join("settings.json"), defaults).unwrap();
+        let app = router(DisplayState {
+            runtime: Arc::new(Mutex::new(Runtime::new(store, dir.path().into()))),
+            #[cfg(feature = "google-validation")]
+            google_colors: None,
+        });
+        let home = html(request(&app, "/tablet", None).await).await;
+        assert!(home.contains(">Today</h2>") && home.contains(">Tomorrow</h2>"));
+        assert!(home.contains(">Coming up</h2>"));
+        assert!(home.contains("weather-current") && !home.contains("weather-days"));
+        assert!(!home.contains("view=chores") && !home.contains("view=rewards"));
+
+        let wall = remote_snapshot(&app, Some("previous")).await;
+        let today = Local::now().date_naive();
+        let date = today + Days::new(14);
+        let calendar =
+            html(request(&app, &format!("/tablet?view=calendar&date={date}"), None).await).await;
+        assert!(calendar.contains("Rolling calendar"));
+        assert!(calendar.contains(&format!("mode=agenda&amp;date={date}")));
+        let agenda = html(
+            request(
+                &app,
+                &format!("/tablet?view=calendar&mode=agenda&date={date}"),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert!(agenda.contains("Weekly agenda"));
+        assert!(agenda.contains(&format!("datetime=\"{date}\"")));
+        assert_eq!(remote_snapshot(&app, None).await, wall);
+
+        let options = |fields| {
+            remote_request(
+                &app,
+                "/settings/chores",
+                "127.0.0.1:3030",
+                false,
+                Some((fields, Some("http://127.0.0.1:3030"))),
+            )
+        };
+        let household = "/tablet/household";
+        assert_eq!(
+            request(&app, household, None).await.status(),
+            StatusCode::NOT_FOUND
+        );
+
+        assert_eq!(
+            options("action=options&enable=1").await.status(),
+            StatusCode::SEE_OTHER
+        );
+        let chores = html(request(&app, "/tablet?view=chores", None).await).await;
+        assert!(chores.contains(">Chores</h1>") && chores.contains("data-my-chores"));
+        assert!(!chores.contains("data-rewards-screen"));
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&html(request(&app, household, None).await).await).unwrap();
+        assert!(snapshot["chores"].is_object() && snapshot["rewards"].is_null());
+
+        assert_eq!(
+            options("action=options&enable=1&earn_stars=1&enable_rewards=1")
+                .await
+                .status(),
+            StatusCode::SEE_OTHER,
+        );
+        let home = html(request(&app, "/tablet", None).await).await;
+        assert!(home.contains("data-tablet-home-chores") && !home.contains(">Coming up</h2>"));
+        assert!(home.contains("view=chores") && !home.contains("view=rewards"));
+        for path in ["/tablet?view=chores", "/tablet?view=rewards"] {
+            let combined = html(request(&app, path, None).await).await;
+            assert!(combined.contains(">Chores &amp; rewards</h1>"));
+            assert_eq!(combined.matches("data-members").count(), 1);
+            assert!(combined.contains("data-my-chores") && combined.contains("data-redeem-dialog"));
+            assert!(!combined.contains("data-manage"));
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2405,6 +2556,12 @@ mod tests {
             );
         }
         let view = read(app.clone()).await;
+        let tablet: Value =
+            serde_json::from_str(&html(request(&app, "/tablet/household", None).await).await)
+                .unwrap();
+        assert_eq!(tablet["chores"]["version"], view["version"]);
+        assert_eq!(tablet["chores"]["members"], view["members"]);
+        assert_eq!(tablet["rewards"], view);
         let reward = view["catalog"][0]["id"].as_str().unwrap();
         let version = view["versions"][member].as_u64().unwrap();
         assert_eq!(view["members"][0]["balance"], 15);
@@ -3262,6 +3419,25 @@ mod tests {
         assert!(visits < family);
         assert!(!custom_header.contains("Google Calendar 2"));
         assert_eq!(custom_grid, wall.split_once("</header>").unwrap().1);
+
+        for path in ["/tablet?view=calendar", "/tablet?view=calendar&mode=agenda"] {
+            let tablet = html(request(&app, path, None).await).await;
+            let (_, toolbar) = tablet
+                .split_once(r#"<header class="tablet-calendar-toolbar">"#)
+                .unwrap();
+            let (toolbar, content) = toolbar.split_once("</header>").unwrap();
+            let heading = toolbar.find("</h1>").unwrap();
+            let legend = toolbar.find(r#"aria-label="Calendar colors""#).unwrap();
+            let modes = toolbar.find(r#"aria-label="Calendar view""#).unwrap();
+            let period = toolbar.find(r#"aria-label="Date navigation""#).unwrap();
+            assert!(heading < legend && legend < modes && modes < period);
+            assert!(toolbar.contains(r#"style="--event-color:#884400;">Visits</li>"#));
+            assert!(
+                toolbar.contains(r#"style="--event-color:#aabb11;">School &amp; Activities</li>"#)
+            );
+            assert!(!content.contains(r#"aria-label="Calendar colors""#));
+            assert!(content.contains("Some calendars are unavailable"));
+        }
 
         let bad = r#"[{"label":"Visits","color":"red"}]"#;
         let response = request(&app, endpoint, Some(&save_legend(bad))).await;

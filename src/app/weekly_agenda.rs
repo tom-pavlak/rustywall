@@ -23,7 +23,7 @@ pub(super) fn view(
     let daily = days
         .by_ref()
         .take(DAYS_PER_WEEK)
-        .map(|day| daily_card(day, today, schools, names))
+        .map(|day| daily_card(day, today, schools, names, None))
         .collect_view();
     let preview_days: Vec<_> = days.take(DAYS_PER_WEEK).collect();
     let preview = next_week(&preview_days, anchor + Days::new(DAYS_PER_WEEK as u64));
@@ -35,28 +35,42 @@ pub(super) fn view(
     }
 }
 
-fn daily_card(
+pub(super) fn daily_card(
     day: &Day,
     today: NaiveDate,
     schools: &[SchoolMenu<'_>],
     names: &Mappings,
+    title: Option<&'static str>,
 ) -> impl IntoView + use<> {
     let date = day.date;
     let weekday = date.format("%A").to_string();
     let weekday_label = weekday.clone();
     let current = date == today;
-    let heading = view! {
-        <div class="weekly-agenda-date-label">
-            <h2 aria-label=weekday_label>
-                <span class="weekly-agenda-weekday">{weekday}</span>
-                <span class="weekly-agenda-weekday-short">{date.format("%a").to_string()}</span>
-            </h2>
-            <span aria-hidden="true">"·"</span>
-            <time datetime=date.to_string() aria-current=current.then_some("date")>
-                {date.format("%b %-d").to_string()}
-            </time>
-        </div>
-        {current.then(|| view! { <span class="weekly-agenda-today-label">"Today"</span> })}
+    let heading = if let Some(title) = title {
+        view! {
+            <div class="tablet-day-heading">
+                <h2>{title}</h2>
+                <time datetime=date.to_string() aria-current=current.then_some("date")>
+                    {date.format("%A · %b %-d").to_string()}
+                </time>
+            </div>
+        }
+        .into_any()
+    } else {
+        view! {
+            <div class="weekly-agenda-date-label">
+                <h2 aria-label=weekday_label>
+                    <span class="weekly-agenda-weekday">{weekday}</span>
+                    <span class="weekly-agenda-weekday-short">{date.format("%a").to_string()}</span>
+                </h2>
+                <span aria-hidden="true">"·"</span>
+                <time datetime=date.to_string() aria-current=current.then_some("date")>
+                    {date.format("%b %-d").to_string()}
+                </time>
+            </div>
+            {current.then(|| view! { <span class="weekly-agenda-today-label">"Today"</span> })}
+        }
+        .into_any()
     };
     let events = (!day.events.is_empty()).then(|| {
         view! {

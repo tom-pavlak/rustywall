@@ -1,5 +1,8 @@
 const rewardsScreen = (() => {
     const screen = document.querySelector("[data-rewards-screen]");
+    if (!screen) return;
+    const sharedMembers = Boolean(screen.closest("[data-shared-members]"));
+    const subheading = sharedMembers ? "h3" : "h2";
     const content = screen.querySelector("[data-rewards-content]");
     const dialog = screen.querySelector("[data-redeem-dialog]");
     const dialogError = dialog.querySelector("[data-redeem-error]");
@@ -17,7 +20,7 @@ const rewardsScreen = (() => {
 
     function section(title) {
         const node = remoteElement("section", "remote-chore-card");
-        node.append(remoteElement("h2", "", title));
+        node.append(remoteElement(subheading, "", title));
         return node;
     }
 
@@ -70,7 +73,7 @@ const rewardsScreen = (() => {
         if (ready) actions.append(action("Redeem", () => ask(reward, member)));
         actions.append(action("Change goal", () => {
             const catalog = content.querySelector("[data-reward-catalog]");
-            catalog?.querySelector("h2").focus();
+            catalog?.querySelector(subheading).focus();
             catalog?.scrollIntoView({ block: "start" });
         }, "remote-chore-release"));
         actions.append(action("Clear goal", () => send({ action: "clear_goal", member: member.id }), "remote-chore-release"));
@@ -79,9 +82,9 @@ const rewardsScreen = (() => {
     }
 
     function catalog(member, goal) {
-        const group = section("Reward catalog");
+        const group = section(sharedMembers ? "Available rewards" : "Reward catalog");
         group.dataset.rewardCatalog = "";
-        group.querySelector("h2").tabIndex = -1;
+        group.querySelector(subheading).tabIndex = -1;
         const rows = remoteElement("ul", "remote-chore-list remote-chore-list-card");
         for (const reward of view.catalog) {
             if (reward.eligible && !reward.eligible.includes(member.id)) continue;
@@ -127,7 +130,8 @@ const rewardsScreen = (() => {
     }
 
     function render() {
-        const member = remoteMembers.show(view?.members, render);
+        const member = sharedMembers ? remoteMembers.member(view?.members)
+            : remoteMembers.show(view?.members, render);
         content.replaceChildren();
         if (!view) {
             content.append(remoteElement("p", "remote-reward-note", "Loading rewards…"));
@@ -140,7 +144,7 @@ const rewardsScreen = (() => {
             content.append(group);
         }
         if (!member) {
-            content.append(remoteElement("p", "remote-reward-note", "Add a household member in Manage to get started."));
+            if (!sharedMembers) content.append(remoteElement("p", "remote-reward-note", householdMemberPrompt(screen)));
             return;
         }
         const goal = view.goals.personal.find(goal => goal.member === member.id);
@@ -166,7 +170,7 @@ const rewardsScreen = (() => {
             confirm.textContent = "Try again";
         } else if (dialog.open) {
             dialog.close();
-            content.querySelector("h2")?.scrollIntoView({ block: "nearest" });
+            content.querySelector(subheading)?.scrollIntoView({ block: "nearest" });
         }
     });
     dialog.addEventListener("close", () => { command = undefined; });

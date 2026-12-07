@@ -43,7 +43,7 @@ pub(super) fn wall(goals: &Goals, limit: usize) -> impl IntoView + use<> {
     )
 }
 
-fn family_row(goal: &FamilyView) -> impl IntoView + use<> {
+pub(super) fn family_row(goal: &FamilyView) -> impl IntoView + use<> {
     goal_row(
         None,
         goal.earned,
