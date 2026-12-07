@@ -32,7 +32,7 @@ If the Pi already runs a kiosk, back up `~/.config/labwc/autostart` before insta
 
 ### Local install on the Pi
 
-1. On the Pi, open this project’s GitHub page in Chromium. Open **Releases**, choose the latest release, and download **install.sh** from **Assets**. Save it in **Downloads**.
+1. On the Pi, open the [latest release](https://github.com/tom-pavlak/rustywall/releases/latest) in Chromium and download **install.sh** from **Assets**. Save it in **Downloads**.
 2. Open **Terminal** on the Pi’s desktop, or press **Ctrl+Alt+T**. Paste this command with **Ctrl+Shift+V**, then press **Enter**.
 
    ```sh
@@ -52,10 +52,11 @@ If the Pi already runs a kiosk, back up `~/.config/labwc/autostart` before insta
 
    If you enabled password authentication, enter the Pi user’s password when prompted.
 
-3. In your browser, open this project’s **Releases** page and copy the link to **install.sh** under **Assets** in the latest release. In the SSH terminal, replace `INSTALLER_URL` with that link and download the script.
+3. In the SSH terminal, download the installer from the latest release.
 
    ```sh
-   curl -fL 'INSTALLER_URL' -o "$HOME/rustywall-install.sh"
+   curl -fL https://github.com/tom-pavlak/rustywall/releases/latest/download/install.sh \
+     -o "$HOME/rustywall-install.sh"
    ```
 
 4. Once the download completes, you can inspect the script in a text editor. Run it from the same SSH terminal.
@@ -109,17 +110,17 @@ To get back to the desktop, press **Alt+F4** while the full-screen calendar is o
 
 ### Update
 
-Download the latest `install.sh` into **Downloads** again, replacing the old copy. Run the same command in Terminal as the same Pi user. Your calendars, settings, and other saved data carry over.
+Download [the latest installer](https://github.com/tom-pavlak/rustywall/releases/latest/download/install.sh) into **Downloads** again, replacing the old copy. Run the same command in Terminal as the same Pi user. Your calendars, settings, and other saved data carry over.
 
 ```sh
 bash ~/Downloads/install.sh
 ```
 
-You can also update over SSH by running the [SSH installation steps](#remote-install-over-ssh) again with the latest installer link.
+You can also update over SSH by repeating the [SSH installation steps](#remote-install-over-ssh).
 
 ### Uninstall
 
-Open Terminal on the Pi and run the command below. If you need a copy of `install.sh`, download it from **Releases** into **Downloads** first.
+Open Terminal on the Pi and run the command below. If you need a copy of `install.sh`, download [the latest installer](https://github.com/tom-pavlak/rustywall/releases/latest/download/install.sh) into **Downloads** first.
 
 ```sh
 bash ~/Downloads/install.sh --uninstall
@@ -176,21 +177,6 @@ Use the printed HTTPS address ending in `/remote`. Settings remain available thr
 
 Use **Add to Home Screen** from your phone’s browser while the remote is open to save a shortcut that opens the remote directly.
 
-## Try a private build
-
-Run **Build Raspberry Pi release** in GitHub Actions to get an ARM64 build. Copy the artifact's installer and binary to the Pi, then install from the local binary.
-
-```sh
-bash install.sh --binary ./rustywall-linux-aarch64
-```
-
-If the Pi can clone the private repo using a GitHub deploy key, you can also run `cargo build --locked --release` on the Pi and pass `--binary target/release/rustywall`. To exercise the download path while private, serve the artifact's files from a trusted HTTPS directory and use its address in `release_url`.
-
-```sh
-release_url=https://my-builds.example.ts.net/rustywall
-curl -fsSL "$release_url/install.sh" | bash -s -- --release-url "$release_url"
-```
-
 ## Maintenance
 
 - The Pi install keeps the program, kiosk profile, and data under `~/.local/share/rustywall/`. Rerun the installer as the same user to update RustyWall while keeping `data/`.
@@ -236,6 +222,16 @@ bash -n install.sh
 cargo fmt --all --check
 cargo test --locked --all-features
 ```
+
+### Test an unreleased build on a Pi
+
+Run **Build Raspberry Pi release** manually in GitHub Actions. Copy `install.sh` and `rustywall-linux-aarch64` from the ARM64 artifact to the same directory on the Pi. Run the installer from that directory.
+
+```sh
+bash install.sh --binary ./rustywall-linux-aarch64
+```
+
+For a build from source on the Pi, run `cargo build --locked --release` and pass `--binary target/release/rustywall` to the installer.
 
 ## License
 
