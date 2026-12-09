@@ -24,6 +24,8 @@ Open **Chores & rewards** to see a household member’s chores, star balance, an
 
 Open `http://127.0.0.1:3030/remote` on the Pi, or append `/remote` to your existing Tailscale Serve HTTPS address on your phone or tablet. The remote switches between Calendar and Agenda and browses up to four weeks in either direction. Navigation returns to the current period after five minutes, while the display mode stays selected.
 
+![Phone remote showing the active Calendar mode, an Agenda button, and week navigation with sample dates](../assets/screenshots/phone-remote.webp)
+
 For a Tailscale address that serves the remote controls alone, mount the remote path on a dedicated HTTPS port and grant household members access to that port. Keep any full-site Serve address restricted to administrators.
 
 ```sh

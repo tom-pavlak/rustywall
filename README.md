@@ -6,7 +6,7 @@ RustyWall is a self-hosted wall calendar for your household. It runs on your own
 
 ## Screenshots
 
-Both views use sample data.
+All screenshots use sample data.
 
 ### Calendar
 
@@ -15,6 +15,10 @@ Both views use sample data.
 ### Agenda
 
 ![Agenda view with seven daily cards, a next-week preview, and school meals](assets/screenshots/agenda.webp)
+
+### Tablet Home
+
+![Landscape tablet view showing Today and Tomorrow with school meals, chores, a family goal, weather, and a countdown](assets/screenshots/tablet-home.webp)
 
 ## Install on Raspberry Pi
 
