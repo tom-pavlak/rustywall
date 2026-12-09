@@ -1,6 +1,7 @@
 mod app;
 mod appearance;
 mod calendar;
+mod chores;
 mod config_file;
 mod countdown;
 mod display_names;
@@ -8,11 +9,13 @@ mod feed;
 mod google;
 #[cfg(feature = "google-validation")]
 mod google_validation;
+mod household;
 mod ics;
 mod location;
 mod meals;
 mod refresh;
 mod remote;
+mod rewards;
 mod settings;
 mod weather;
 
@@ -47,6 +50,7 @@ struct DisplayState {
 struct Runtime {
     store: settings::Store,
     navigation: remote::Navigation,
+    parent: household::Sessions,
     config: settings::Config,
     calendars: feed::Calendars,
     meals_directory: std::path::PathBuf,
@@ -63,6 +67,7 @@ impl Runtime {
         Self {
             store,
             navigation: remote::Navigation::default(),
+            parent: household::Sessions::default(),
             config,
             calendars,
             meals_directory,
@@ -104,8 +109,42 @@ impl Runtime {
     }
 
     fn display_snapshot(&self, today: chrono::NaiveDate) -> remote::Snapshot {
-        self.navigation
-            .snapshot(self.config.display_mode, today, tokio::time::Instant::now())
+        let mut snapshot =
+            self.navigation
+                .snapshot(self.config.display_mode, today, tokio::time::Instant::now());
+        let chores = &self.store.chores.data;
+        let modules = self.config.sidebar.modules(self.config.display_mode);
+        snapshot.household = chores.enabled.then(|| remote::HouseholdStatus {
+            version: chores.tag(today),
+            sidebar: (modules.chores && chores.available())
+                || (modules.rewards && chores.has_reward_goals()),
+            rewards: chores.rewards_enabled(),
+        });
+        snapshot
+    }
+
+    async fn save_chores(
+        &mut self,
+        mut store: chores::Store,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        let (store, directory_sync) = tokio::task::spawn_blocking(move || {
+            let directory = store.persist()?;
+            Ok::<_, std::io::Error>((store, directory.sync_all()))
+        })
+        .await
+        .map_err(|_| save_failure())?
+        .map_err(|error| {
+            eprintln!("RustyWall: could not save household data ({error}).");
+            save_failure()
+        })?;
+        if self.store.chores.data.parent_pin != store.data.parent_pin || !store.data.enabled {
+            self.parent = household::Sessions::default();
+        }
+        self.store.chores = Arc::new(store);
+        directory_sync.map_err(|error| {
+            eprintln!("RustyWall: household data replaced but directory sync failed ({error}).");
+            save_failure()
+        })
     }
 
     async fn save(&mut self, change: settings::Change) -> Result<(), (StatusCode, &'static str)> {
@@ -203,6 +242,12 @@ fn router(state: DisplayState) -> Router {
         .route("/", get(home))
         .route("/settings", get(settings))
         .route(
+            "/settings/chores",
+            axum::routing::post(save_household_settings)
+                .layer(axum::extract::DefaultBodyLimit::max(2048))
+                .layer(axum::middleware::from_fn(remote::protect)),
+        )
+        .route(
             "/settings/google/connect",
             axum::routing::post(google::setup::connect),
         )
@@ -258,6 +303,7 @@ async fn home(State(state): State<DisplayState>) -> impl IntoResponse {
         display_names,
         legend_entries,
         selections,
+        chores,
     ) = {
         let runtime = state.runtime.lock().await;
         (
@@ -274,6 +320,7 @@ async fn home(State(state): State<DisplayState>) -> impl IntoResponse {
             (runtime.config.legend_mode == settings::LegendMode::Custom)
                 .then(|| runtime.config.legend_entries.clone()),
             runtime.config.countdowns.clone(),
+            runtime.store.chores.clone(),
         )
     };
     #[cfg(feature = "google-validation")]
@@ -300,6 +347,7 @@ async fn home(State(state): State<DisplayState>) -> impl IntoResponse {
         },
         &display_names,
         legend_entries.as_deref(),
+        &chores.data,
     )
     .to_html();
     ([(CACHE_CONTROL, "no-store")], Html(html))
@@ -346,7 +394,7 @@ async fn render_settings(
     names: app::display_names::Browse,
     feedback: Option<app::settings::Feedback>,
 ) -> impl IntoResponse + use<> {
-    let (config, sources, forecast, google, meals) = {
+    let (config, sources, forecast, google, meals, chores) = {
         let runtime = state.runtime.lock().await;
         (
             runtime.config.clone(),
@@ -354,6 +402,7 @@ async fn render_settings(
             runtime.weather.borrow().clone(),
             runtime.calendars.google(),
             runtime.calendars.meal_sources(&runtime.config),
+            runtime.store.chores.clone(),
         )
     };
     let google_calendars = if query.google_calendars {
@@ -376,6 +425,7 @@ async fn render_settings(
     let browse = query.browse || query.page > 0 || !query.q.trim().is_empty();
     let html = app::settings::page(
         &config,
+        &chores.data,
         &sources,
         &meals,
         &forecast,
@@ -453,6 +503,33 @@ async fn save_settings(
         .into_response()
 }
 
+async fn save_household_settings(
+    State(state): State<DisplayState>,
+    Form(form): Form<household::SettingsForm>,
+) -> Response {
+    let result = household::save_settings(state.clone(), form).await;
+    let section = settings::Section::Household;
+    let (status, message) = match result {
+        Ok(()) => return Redirect::to(section.saved_url()).into_response(),
+        Err(error) => error,
+    };
+    (
+        status,
+        render_settings(
+            &state,
+            SettingsQuery::default(),
+            Default::default(),
+            Some(app::settings::Feedback {
+                section,
+                message,
+                error: true,
+            }),
+        )
+        .await,
+    )
+        .into_response()
+}
+
 fn save_failure() -> (StatusCode, &'static str) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -518,7 +595,9 @@ async fn set_countdown(
         let fields = form.presentation;
         match countdown::Presentation::parse(&fields.display_name, &fields.emoji, &fields.order) {
             Ok(presentation) => Some(presentation),
-            Err(message) => return countdown_error(&state, StatusCode::BAD_REQUEST, message).await,
+            Err(message) => {
+                return countdown_error(&state, StatusCode::BAD_REQUEST, message).await;
+            }
         }
     } else {
         None
@@ -594,7 +673,10 @@ async fn countdown_error(
 async fn stylesheet() -> ([(axum::http::HeaderName, &'static str); 1], &'static str) {
     (
         [(CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../style/main.css"),
+        concat!(
+            include_str!("../style/chores.css"),
+            include_str!("../style/main.css")
+        ),
     )
 }
 
@@ -1104,6 +1186,12 @@ mod tests {
 
         let app = open();
         let single = wall_with(&app, &["Breakfast source text", "Lunch alias"]).await;
+        let (_, layout) = single
+            .split_once(r#"<div class="calendar-layout">"#)
+            .unwrap();
+        let (layout, _) = layout.split_once("</footer></div>").unwrap();
+        assert!(layout.contains(r#"class="calendar-viewport""#));
+        assert!(layout.contains(r#"class="school-meals""#));
         let (calendar, footer) = single.split_once("<footer").unwrap();
         assert!(!calendar.contains("Breakfast source text") && !calendar.contains("Lunch alias"));
         assert!(!footer.contains("Lunch source text"));
@@ -1130,10 +1218,14 @@ mod tests {
         remote_snapshot(&app, Some("agenda")).await;
         remote_snapshot(&app, Some("next")).await;
         let wall = html(request(&app, "/", None).await).await;
-        let (_, footer) = wall.split_once("<footer").unwrap();
-        assert!(footer.contains("Later lunch"));
-        assert!(footer.contains(&later.format("%A · %b %-d").to_string()));
-        assert!(!footer.contains("Lunch alias"));
+        assert!(!wall.contains("<footer"));
+        let card = wall
+            .split(r#"<section class="weekly-agenda-card"#)
+            .find(|card| card.contains("Later lunch"))
+            .unwrap();
+        assert!(card.contains(&format!(r#"datetime="{later}""#)));
+        assert!(card.contains(r#"class="weekly-agenda-meals""#));
+        assert!(!wall.contains("Lunch alias"));
         remote_snapshot(&app, Some("calendar")).await;
 
         save(
@@ -1327,6 +1419,7 @@ mod tests {
         let app = router(DisplayState {
             runtime: Arc::new(Mutex::new(Runtime {
                 navigation: remote::Navigation::default(),
+                parent: household::Sessions::default(),
                 google_sign_in: google::setup::SignIn::default(),
                 meals_directory: meals::directory(),
                 store,
@@ -1349,8 +1442,7 @@ mod tests {
         assert!(!full_width.contains("<aside"));
         assert_eq!(full_width.matches(r#"class="week""#).count(), 4);
 
-        let fields =
-            "section=sidebar&sidebar_width=18&sidebar_lookahead=14&sidebar_order=upcoming_first";
+        let fields = "section=sidebar&sidebar_lookahead=14&sidebar_order=upcoming_first";
         let endpoint = "/settings/configuration";
         for (selected, today, upcoming) in [
             ("&sidebar_today=1&sidebar_show_elapsed=1", true, false),
@@ -1364,7 +1456,7 @@ mod tests {
                 "/settings?saved=sidebar#sidebar"
             );
             let wall = html(request(&app, "/", None).await).await;
-            assert!(wall.contains("board-with-sidebar") && wall.contains("--sidebar-width:18%"));
+            assert!(wall.contains("board-with-sidebar") && wall.contains("--sidebar-width:20%"));
             assert_eq!(wall.contains("Nothing scheduled today"), today);
             assert_eq!(wall.contains("No upcoming events"), upcoming);
             if today && upcoming {
@@ -1381,20 +1473,16 @@ mod tests {
                 calendar: settings::SidebarModules {
                     today: true,
                     upcoming: true,
+                    chores: false,
+                    rewards: false,
                 },
                 agenda: settings::SidebarModules::default(),
-                width: 18,
                 order: settings::SidebarOrder::UpcomingFirst,
                 lookahead: 14,
                 show_elapsed: false,
             }
         );
-        let response = request(
-            &app,
-            endpoint,
-            Some("section=sidebar&sidebar_width=18&sidebar_lookahead=22"),
-        )
-        .await;
+        let response = request(&app, endpoint, Some("section=sidebar&sidebar_lookahead=22")).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(html(response).await.contains("Enter an upcoming lookahead"));
         let response = request(&app, endpoint, Some(fields)).await;
@@ -1485,6 +1573,18 @@ mod tests {
         forwarded: bool,
         form: Option<(&str, Option<&str>)>,
     ) -> Response {
+        app.clone()
+            .oneshot(remote_http_request(path, host, forwarded, form))
+            .await
+            .unwrap()
+    }
+
+    fn remote_http_request(
+        path: &str,
+        host: &str,
+        forwarded: bool,
+        form: Option<(&str, Option<&str>)>,
+    ) -> Request<Body> {
         let mut request = Request::builder().uri(path).header(HOST, host);
         if forwarded {
             request = request
@@ -1503,10 +1603,24 @@ mod tests {
             }
             None => Body::empty(),
         };
-        app.clone()
-            .oneshot(request.body(body).unwrap())
-            .await
-            .unwrap()
+        request.body(body).unwrap()
+    }
+
+    async fn edit_household(app: &Router, form: &str) -> Response {
+        let host = "127.0.0.1:3030";
+        let path = "/remote/household";
+        let editor = remote_request(app, path, host, false, None).await;
+        let mut request = remote_http_request(
+            path,
+            host,
+            false,
+            Some((form, Some("http://127.0.0.1:3030"))),
+        );
+        request.headers_mut().insert(
+            axum::http::header::IF_MATCH,
+            editor.headers()[axum::http::header::ETAG].clone(),
+        );
+        app.clone().oneshot(request).await.unwrap()
     }
 
     async fn remote_snapshot(app: &Router, action: Option<&str>) -> serde_json::Value {
@@ -1779,6 +1893,724 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn household_commands_validate_and_synchronize_with_both_wall_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let launch = || {
+            let store = settings::Store::open(path.clone(), settings::Config::default()).unwrap();
+            router(DisplayState {
+                runtime: Arc::new(Mutex::new(Runtime::new(store, dir.path().into()))),
+                #[cfg(feature = "google-validation")]
+                google_colors: None,
+            })
+        };
+        let app = launch();
+        let host = "127.0.0.1:3030";
+        let origin = "http://127.0.0.1:3030";
+        let missing = remote_request(&app, "/remote/chores", host, false, None).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let forbidden = remote_request(
+            &app,
+            "/settings/chores",
+            "rebind.test",
+            false,
+            Some(("action=options&enable=1", Some("http://rebind.test"))),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        let options = remote_request(
+            &app,
+            "/settings/chores",
+            host,
+            false,
+            Some(("action=options&enable=1&earn_stars=1", Some(origin))),
+        )
+        .await;
+        assert_eq!(options.status(), StatusCode::SEE_OTHER);
+        assert!(remote_snapshot(&app, None).await["household"].is_object());
+        for form in [
+            "action=member&title=Alex&color=%23a37e29",
+            "action=member&title=Sam&color=%237542a0",
+            "action=chore&title=Fold+towels&repeat=once&value=5&chore_enabled=1",
+        ] {
+            assert_eq!(edit_household(&app, form).await.status(), StatusCode::OK);
+        }
+        let visibility =
+            "section=sidebar&sidebar_lookahead=7&sidebar_calendar_chores=1&sidebar_agenda_chores=1";
+        assert_eq!(
+            request(&app, "/settings/configuration", Some(visibility))
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let settings = html(request(&app, "/settings?open=household", None).await).await;
+        assert!(disclosure_open(&settings, "household"));
+        assert!(settings.contains("Parent PIN") && !settings.contains("Fold towels"));
+        let editors =
+            html(remote_request(&app, "/remote/household", host, false, None).await).await;
+        assert!(editors.contains("Stars earned") && editors.contains("Fold towels"));
+        assert!(editors.contains("aria-label=\"Earn 5 stars\""));
+        let gold_fill = r##"fill="#f4bc48""##;
+        assert!(editors.contains(gold_fill));
+        let remote = html(remote_request(&app, "/remote", host, false, None).await).await;
+        assert!(remote.contains(gold_fill));
+        assert!(remote.contains("data-manage") && !remote.contains("<progress"));
+        let view: serde_json::Value = serde_json::from_str(
+            &html(remote_request(&app, "/remote/chores", host, false, None).await).await,
+        )
+        .unwrap();
+        let chore = view["entries"][0]["id"].as_str().unwrap();
+        let version = view["entries"][0]["version"].as_str().unwrap();
+        let first = view["members"][0]["id"].as_str().unwrap();
+        let second = view["members"][1]["id"].as_str().unwrap();
+
+        let wall = html(request(&app, "/", None).await).await;
+        assert!(wall.contains(r#"data-agenda-module="chores""#) && wall.contains("Fold towels"));
+        assert!(wall.contains(gold_fill));
+        let _ = remote_snapshot(&app, Some("agenda")).await;
+        let wall = html(request(&app, "/", None).await).await;
+        assert!(wall.contains(r#"data-agenda-module="chores""#) && wall.contains("weekly-agenda"));
+        assert!(!wall.contains("data-chore-action"));
+
+        let first_form =
+            format!("action=claim&member={first}&occurrence={chore}&version={version}");
+        let second_form =
+            format!("action=claim&member={second}&occurrence={chore}&version={version}");
+        let (a, b) = tokio::join!(
+            remote_request(
+                &app,
+                "/remote/chores",
+                host,
+                false,
+                Some((&first_form, Some(origin)))
+            ),
+            remote_request(
+                &app,
+                "/remote/chores",
+                host,
+                false,
+                Some((&second_form, Some(origin)))
+            ),
+        );
+        assert!(matches!(
+            (a.status(), b.status()),
+            (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+        ));
+        let (winner, other, accepted) = if a.status() == StatusCode::OK {
+            (first, second, a)
+        } else {
+            (second, first, b)
+        };
+        let claimed: serde_json::Value = serde_json::from_str(&html(accepted).await).unwrap();
+        let version = claimed["household"]["entries"][0]["version"]
+            .as_str()
+            .unwrap();
+        let wall = html(request(&app, "/", None).await).await;
+        assert!(wall.contains("aria-label=\"Incomplete\""));
+        assert!(wall.contains("aria-label=\"Earn 5 stars\""));
+        let complete =
+            format!("action=complete&member={winner}&occurrence={chore}&version={version}");
+        let outsider =
+            format!("action=complete&member={other}&occurrence={chore}&version={version}");
+        assert_eq!(
+            remote_request(
+                &app,
+                "/remote/chores",
+                host,
+                false,
+                Some((&outsider, Some(origin)))
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+        let cross_origin = remote_request(
+            &app,
+            "/remote/chores",
+            host,
+            false,
+            Some((&complete, Some("https://elsewhere.test"))),
+        )
+        .await;
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        let injected = format!("{complete}&stars=999");
+        assert!(
+            remote_request(
+                &app,
+                "/remote/chores",
+                host,
+                false,
+                Some((&injected, Some(origin)))
+            )
+            .await
+            .status()
+            .is_client_error()
+        );
+        assert_eq!(
+            remote_request(
+                &app,
+                "/remote/chores",
+                host,
+                false,
+                Some((&complete, Some(origin)))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            remote_request(
+                &app,
+                "/remote/chores",
+                host,
+                false,
+                Some((&complete, Some(origin)))
+            )
+            .await
+            .status(),
+            StatusCode::CONFLICT
+        );
+
+        let restarted = launch();
+        let reopened: serde_json::Value = serde_json::from_str(
+            &html(remote_request(&restarted, "/remote/chores", host, false, None).await).await,
+        )
+        .unwrap();
+        let winner = reopened["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|member| member["id"] == winner)
+            .unwrap();
+        assert_eq!(winner["balance"], 5);
+        assert_eq!(reopened["entries"][0]["done"], true);
+        let wall = html(request(&restarted, "/", None).await).await;
+        assert!(wall.contains("chore-wall-done"));
+        assert!(wall.contains("chore-title-done") && wall.contains("aria-label=\"Complete\""));
+        assert!(!wall.contains("aria-label=\"Earn 5 stars\""));
+        assert!(!wall.contains("chore-wall-progress"));
+        let response = remote_request(
+            &restarted,
+            "/settings/chores",
+            host,
+            false,
+            Some(("action=options&enable=1", Some(origin))),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let plain =
+            html(remote_request(&restarted, "/remote/chores", host, false, None).await).await;
+        assert!(!plain.contains("\"balance\"") && !plain.contains("\"stars\":5"));
+        let wall = html(request(&restarted, "/", None).await).await;
+        assert!(!wall.contains("class=\"chore-stars\""));
+        let editors =
+            html(remote_request(&restarted, "/remote/household", host, false, None).await).await;
+        assert!(!editors.contains("Stars earned"));
+    }
+
+    #[tokio::test]
+    async fn parent_mode_supports_loopback_and_https_with_expiring_sessions() {
+        use axum::http::header::{COOKIE, ETAG, IF_MATCH, RETRY_AFTER, SET_COOKIE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let launch = || {
+            let store = settings::Store::open(path.clone(), settings::Config::default()).unwrap();
+            router(DisplayState {
+                runtime: Arc::new(Mutex::new(Runtime::new(store, dir.path().into()))),
+                #[cfg(feature = "google-validation")]
+                google_colors: None,
+            })
+        };
+        let app = launch();
+        let host = "wall.example.ts.net:8443";
+        let origin = "https://wall.example.ts.net:8443";
+        let local = "127.0.0.1:3030";
+        let local_origin = "http://127.0.0.1:3030";
+        let settings_path = "/settings/chores";
+        let editors = "/remote/household";
+        let unlock = "/remote/household/unlock";
+        let lock = "/remote/household/lock";
+
+        let send = |path: &'static str, form: Option<&'static str>| {
+            remote_request(
+                &app,
+                path,
+                host,
+                true,
+                form.map(|form| (form, Some(origin))),
+            )
+        };
+        let local_send = |path: &'static str, form: Option<&'static str>| {
+            remote_request(
+                &app,
+                path,
+                local,
+                false,
+                form.map(|form| (form, Some(local_origin))),
+            )
+        };
+        let pin = "pin=028642";
+        assert_eq!(
+            local_send(settings_path, Some("action=options&enable=1"))
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let set_pin = "action=set_pin&pin=028642";
+        assert_eq!(
+            local_send(settings_path, Some(set_pin)).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(send(editors, None).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            local_send(editors, None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (http_host, http_origin) in [
+            ("192.168.1.10:3030", "http://192.168.1.10:3030"),
+            (host, "http://wall.example.ts.net:8443"),
+        ] {
+            let response = remote_request(
+                &app,
+                unlock,
+                http_host,
+                false,
+                Some((pin, Some(http_origin))),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(!response.headers().contains_key(SET_COOKIE));
+        }
+        let cross_origin = remote_request(
+            &app,
+            unlock,
+            host,
+            true,
+            Some((pin, Some("https://elsewhere.test"))),
+        )
+        .await;
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+        for _ in 0..4 {
+            assert_eq!(
+                send(unlock, Some("pin=0000")).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let unlocked = send(unlock, Some(pin)).await;
+        assert_eq!(unlocked.status(), StatusCode::OK);
+        assert_eq!(unlocked.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(unlocked.headers()["x-parent-session-seconds"], "900");
+        let cookie = unlocked.headers()[SET_COOKIE].to_str().unwrap();
+        assert!(
+            cookie
+                .contains("Path=/remote/household; Secure; HttpOnly; SameSite=Strict; Max-Age=900")
+        );
+        let token = cookie.split(';').next().unwrap();
+        let throttled = local_send(unlock, Some(pin)).await;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(throttled.headers().contains_key(RETRY_AFTER));
+        let tag = unlocked.headers()[ETAG].clone();
+
+        let authorized = |path, form: Option<&str>, at: &str| {
+            let origin = format!("https://{at}");
+            let mut request = remote_http_request(
+                path,
+                at,
+                true,
+                form.map(|form| (form, Some(origin.as_str()))),
+            );
+            request.headers_mut().insert(COOKIE, token.parse().unwrap());
+            request.headers_mut().insert(IF_MATCH, tag.clone());
+            request
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(authorized(editors, None, "wall.example.ts.net"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(authorized("/remote/settings", None, host))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let options = authorized(editors, Some("action=options&enable=1"), host);
+        assert_eq!(
+            app.clone().oneshot(options).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let edit = "action=member&title=Alex&color=%23a37e29";
+        let updated = app
+            .clone()
+            .oneshot(authorized(editors, Some(edit), host))
+            .await
+            .unwrap();
+        assert!(html(updated).await.contains("Alex"));
+        assert_eq!(
+            app.clone()
+                .oneshot(authorized(editors, Some(edit), host))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        let restarted = launch();
+        assert_eq!(
+            restarted
+                .oneshot(authorized(editors, None, host))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(901)).await;
+        assert_eq!(
+            app.clone()
+                .oneshot(authorized(editors, None, host))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        tokio::time::resume();
+
+        let unlocked = local_send(unlock, Some(pin)).await;
+        assert_eq!(unlocked.status(), StatusCode::OK);
+        let cookie = unlocked.headers()[SET_COOKIE].to_str().unwrap();
+        assert!(cookie.starts_with("rustywall-parent-local="));
+        assert!(cookie.contains("Path=/remote/household; HttpOnly; SameSite=Strict; Max-Age=900"));
+        let token = cookie.split(';').next().unwrap();
+        let local_session = |path, form| {
+            let mut request = remote_http_request(path, local, false, form);
+            request.headers_mut().insert(COOKIE, token.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(IF_MATCH, unlocked.headers()[ETAG].clone());
+            request
+        };
+        let edit = Some((
+            "action=member&title=Sam&color=%237542a0",
+            Some(local_origin),
+        ));
+        let updated = app
+            .clone()
+            .oneshot(local_session(editors, edit))
+            .await
+            .unwrap();
+        assert!(html(updated).await.contains("Sam"));
+        let logout = local_session(lock, Some(("", Some(local_origin))));
+        assert_eq!(
+            app.clone().oneshot(logout).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(local_session(editors, None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            local_send(settings_path, Some("action=remove_pin"))
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(local_send(editors, None).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reward_routes_serialize_redemptions_and_keep_parent_actions_isolated() {
+        use axum::http::header::{COOKIE, ETAG, IF_MATCH, SET_COOKIE};
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let launch = || {
+            let store = settings::Store::open(path.clone(), settings::Config::default()).unwrap();
+            router(DisplayState {
+                runtime: Arc::new(Mutex::new(Runtime::new(store, dir.path().into()))),
+                #[cfg(feature = "google-validation")]
+                google_colors: None,
+            })
+        };
+        let app = launch();
+        let host = "127.0.0.1:3030";
+        let origin = "http://127.0.0.1:3030";
+        let rewards_path = "/remote/rewards";
+        let admin_path = "/remote/household/rewards";
+
+        assert_eq!(
+            remote_request(&app, rewards_path, host, false, None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            remote_request(
+                &app,
+                "/settings/chores",
+                host,
+                false,
+                Some((
+                    "action=options&enable=1&earn_stars=1&enable_rewards=1",
+                    Some(origin),
+                ))
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        for form in [
+            "action=member&title=Lucy&color=%23a37e29",
+            "action=member&title=Julia&color=%237542a0",
+        ] {
+            assert_eq!(edit_household(&app, form).await.status(), StatusCode::OK);
+        }
+        let read = |app: Router| async move {
+            let response = remote_request(&app, rewards_path, host, false, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_str::<Value>(&html(response).await).unwrap()
+        };
+        let view = read(app.clone()).await;
+        let member = view["members"][0]["id"].as_str().unwrap();
+        let exercises = [
+            "action=reward&title=Extra+screen+time&value=5&enabled=1".to_owned(),
+            "action=save_family&title=Family+outing&value=40".to_owned(),
+            format!("action=award&member={member}&value=15"),
+        ];
+        for form in exercises {
+            let response = remote_request(&app, "/remote/household", host, false, None).await;
+            let tag = response.headers()[ETAG].clone();
+            let submit = || {
+                let mut req =
+                    remote_http_request(admin_path, host, false, Some((&form, Some(origin))));
+                req.headers_mut().insert(IF_MATCH, tag.clone());
+                app.clone().oneshot(req)
+            };
+            assert_eq!(submit().await.unwrap().status(), StatusCode::OK);
+            assert_eq!(
+                submit().await.unwrap().status(),
+                StatusCode::PRECONDITION_FAILED
+            );
+        }
+        let view = read(app.clone()).await;
+        let reward = view["catalog"][0]["id"].as_str().unwrap();
+        let version = view["versions"][member].as_u64().unwrap();
+        assert_eq!(view["members"][0]["balance"], 15);
+        assert_eq!(view["goals"]["family"]["earned"], 15);
+        let editors =
+            html(remote_request(&app, "/remote/household", host, false, None).await).await;
+        assert!(editors.contains("Manage stars") && editors.contains("Recent activity"));
+        assert!(
+            editors.contains("Family outing") && editors.contains(r#"aria-label="15 of 40 stars""#)
+        );
+        assert!(editors.find("Rewards &amp; stars") < editors.find("Household members"));
+        assert!(editors.find("Household members") < editors.find("Recent activity"));
+        assert!(!editors.contains("Count toward family goal"));
+        assert!(!editors.contains("Correct balance"));
+        let first = format!(
+            "action=redeem&member={member}&reward={reward}&cost=5&version={version}&request=concurrent-first-01"
+        );
+        let second = format!(
+            "action=redeem&member={member}&reward={reward}&cost=5&version={version}&request=concurrent-second-01"
+        );
+        let (first_result, second_result) = tokio::join!(
+            remote_request(
+                &app,
+                rewards_path,
+                host,
+                false,
+                Some((&first, Some(origin)))
+            ),
+            remote_request(
+                &app,
+                rewards_path,
+                host,
+                false,
+                Some((&second, Some(origin)))
+            ),
+        );
+        assert!(matches!(
+            (first_result.status(), second_result.status()),
+            (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+        ));
+        let accepted = if first_result.status() == StatusCode::OK {
+            first
+        } else {
+            second
+        };
+        let restarted = launch();
+        assert_eq!(
+            remote_request(
+                &restarted,
+                rewards_path,
+                host,
+                false,
+                Some((&accepted, Some(origin)))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let view = read(restarted.clone()).await;
+        assert_eq!(view["members"][0]["balance"], 10);
+        assert_eq!(view["recent"][member].as_array().unwrap().len(), 1);
+        assert_eq!(view["goals"]["family"]["earned"], 15);
+        assert_eq!(
+            remote_request(
+                &restarted,
+                rewards_path,
+                host,
+                false,
+                Some((&accepted, Some("http://other.test")))
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let select = format!("action=select_goal&member={member}&reward={reward}");
+        assert_eq!(
+            remote_request(
+                &restarted,
+                rewards_path,
+                host,
+                false,
+                Some((&select, Some(origin)))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let matrix = "section=sidebar&sidebar_lookahead=7&sidebar_agenda_rewards=1";
+        assert_eq!(
+            request(&restarted, "/settings/configuration", Some(matrix))
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let calendar = html(request(&restarted, "/", None).await).await;
+        assert!(!calendar.contains(r#"data-agenda-module="rewards""#));
+        let _ = remote_snapshot(&restarted, Some("agenda")).await;
+        let agenda = html(request(&restarted, "/", None).await).await;
+        assert!(
+            agenda.contains(r#"data-agenda-module="rewards""#)
+                && agenda.contains("Family outing")
+                && agenda.contains("Extra screen time")
+        );
+        assert!(agenda.contains("--sidebar-width:16%"));
+        assert!(!agenda.contains("data-redeem"));
+        let remote = html(request(&restarted, "/remote", None).await).await;
+        assert!(
+            remote.contains("data-rewards-screen")
+                && remote.contains(r#"data-destination="rewards""#)
+        );
+        assert!(remote.contains("data-stars-dialog") && remote.contains("data-stars-members"));
+        assert!(remote.contains(r#"value="remove_stars""#));
+        assert!(!remote.contains(r#"name="reason""#));
+
+        assert_eq!(
+            remote_request(
+                &restarted,
+                "/settings/chores",
+                host,
+                false,
+                Some(("action=set_pin&pin=082516", Some(origin),))
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        let removal = format!("action=remove_stars&member={member}&value=12");
+        assert_eq!(
+            remote_request(
+                &restarted,
+                admin_path,
+                host,
+                false,
+                Some((&removal, Some(origin)))
+            )
+            .await
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let unlock = remote_request(
+            &restarted,
+            "/remote/household/unlock",
+            host,
+            false,
+            Some(("pin=082516", Some(origin))),
+        )
+        .await;
+        assert_eq!(unlock.status(), StatusCode::OK);
+        let cookie = unlock.headers()[SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        for (form, expected) in [
+            (
+                format!("action=remove_stars&member={member}&value=-12"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                format!("action=award&member={member}&value=0"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (removal.clone(), StatusCode::OK),
+            (removal, StatusCode::PRECONDITION_FAILED),
+        ] {
+            let mut req = remote_http_request(admin_path, host, false, Some((&form, Some(origin))));
+            req.headers_mut()
+                .insert(IF_MATCH, unlock.headers()[ETAG].clone());
+            req.headers_mut().insert(COOKIE, cookie.parse().unwrap());
+            assert_eq!(
+                restarted.clone().oneshot(req).await.unwrap().status(),
+                expected
+            );
+        }
+        let view = read(restarted.clone()).await;
+        assert_eq!(view["members"][0]["balance"], -2);
+        assert_eq!(view["goals"]["family"]["earned"], 15);
+        let agenda = html(request(&restarted, "/", None).await).await;
+        assert!(agenda.contains(r#"aria-label="15 of 40 stars""#));
+        assert!(agenda.contains(r#"aria-label="-2 of 5 stars""#));
+        assert_eq!(
+            remote_request(
+                &restarted,
+                "/settings/chores",
+                host,
+                false,
+                Some(("action=options&enable=1&earn_stars=1", Some(origin),))
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            remote_request(&restarted, rewards_path, host, false, None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let agenda = html(request(&restarted, "/", None).await).await;
+        assert!(!agenda.contains(r#"data-agenda-module="rewards""#));
+        assert!(!agenda.contains("--sidebar-width"));
+    }
+
+    #[tokio::test]
     async fn sidebar_matrix_switches_modules_and_width_with_the_view() {
         let dir = tempfile::tempdir().unwrap();
         let store = settings::Store::open(
@@ -1793,25 +2625,66 @@ mod tests {
         });
 
         let endpoint = "/settings/configuration";
-        let shared = "section=sidebar&sidebar_width=20&sidebar_lookahead=7";
-        let model = format!("{shared}&sidebar_today=1&sidebar_upcoming=1");
+        let shared = "section=sidebar&sidebar_lookahead=7";
+        let model = format!("{shared}&sidebar_today=1&sidebar_upcoming=1&sidebar_agenda_chores=1");
         assert_eq!(
             request(&app, endpoint, Some(&model)).await.status(),
             StatusCode::SEE_OTHER
         );
         let settings = html(request(&app, "/settings?open=sidebar", None).await).await;
         assert!(settings.contains("Calendar: Today, Upcoming · Agenda: Off"));
-        assert!(settings.contains("Today in Agenda"));
+        assert!(settings.contains("Chores in Agenda"));
+        assert!(!settings.contains("Show chores on the wall"));
+        assert!(!settings.contains(r#"name="sidebar_width""#));
         let calendar = html(request(&app, "/", None).await).await;
         assert!(calendar.contains(r#"data-agenda-module="today""#));
         assert!(calendar.contains(r#"data-agenda-module="upcoming""#));
+        assert!(!calendar.contains(r#"data-agenda-module="chores""#));
+        assert!(calendar.contains("--sidebar-width:20%"));
 
         let _ = remote_snapshot(&app, Some("agenda")).await;
         let agenda = html(request(&app, "/", None).await).await;
         assert!(!agenda.contains("board-with-sidebar"));
+        assert!(!agenda.contains("--sidebar-width"));
         assert!(agenda.contains("weekly-agenda"));
 
+        let response = remote_request(
+            &app,
+            "/settings/chores",
+            "127.0.0.1:3030",
+            false,
+            Some((
+                "action=options&enable=1&earn_stars=1",
+                Some("http://127.0.0.1:3030"),
+            )),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            edit_household(&app, "action=member&title=Alex&color=%23a37e29")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let settings = html(request(&app, "/settings?open=sidebar", None).await).await;
+        assert!(settings.contains("Calendar: Today, Upcoming · Agenda: Chores"));
+        let agenda = html(request(&app, "/", None).await).await;
+        assert!(agenda.contains("board-with-sidebar"));
+        assert!(agenda.contains(r#"data-agenda-module="chores""#));
+        assert!(!agenda.contains(r#"data-agenda-module="today""#));
+        assert!(!agenda.contains(r#"data-agenda-module="upcoming""#));
+        assert!(agenda.contains("--sidebar-width:16%"));
+        assert_eq!(
+            remote_snapshot(&app, None).await["household"]["sidebar"],
+            true
+        );
         let _ = remote_snapshot(&app, Some("calendar")).await;
+        assert_eq!(
+            remote_snapshot(&app, None).await["household"]["sidebar"],
+            false
+        );
+
         let alternate = format!("{shared}&sidebar_agenda_today=1&sidebar_agenda_upcoming=1");
         assert_eq!(
             request(&app, endpoint, Some(&alternate)).await.status(),
@@ -1824,6 +2697,10 @@ mod tests {
         assert!(agenda.contains("board-with-sidebar"));
         assert!(agenda.contains(r#"data-agenda-module="today""#));
         assert!(agenda.contains(r#"data-agenda-module="upcoming""#));
+        assert!(!agenda.contains(r#"data-agenda-module="chores""#));
+        let chores = remote_request(&app, "/remote/chores", "127.0.0.1:3030", false, None).await;
+        assert_eq!(chores.status(), StatusCode::OK);
+        assert!(html(chores).await.contains(r#""stars":true"#));
     }
 
     #[tokio::test]
@@ -1919,6 +2796,7 @@ mod tests {
         let app = router(DisplayState {
             runtime: Arc::new(Mutex::new(Runtime {
                 navigation: remote::Navigation::default(),
+                parent: household::Sessions::default(),
                 google_sign_in: google::setup::SignIn::default(),
                 meals_directory: meals::directory(),
                 store,
@@ -1943,6 +2821,7 @@ mod tests {
             "sidebar",
             "weather",
             "countdowns",
+            "household",
             "school-meals",
             "display-names",
         ];
@@ -1973,10 +2852,11 @@ mod tests {
         assert!(wall.contains(r#"href="/brand/calendar.webmanifest""#));
         assert!(!wall.contains(r#"class="legend""#));
         assert!(!wall.contains("data-custom-accent"));
+        assert!(!wall.contains("wall-version"));
         let response = request(
             &app,
             "/settings/configuration",
-            Some("section=display&background=seasonal&season=winter&lighting=twilight&show_calendar_legend=1&use_custom_calendar_accent=1&calendar_accent=%23446BDD"),
+            Some("section=display&background=seasonal&season=winter&lighting=twilight&show_calendar_legend=1&show_wall_version=1&use_custom_calendar_accent=1&calendar_accent=%23446BDD"),
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -1988,6 +2868,10 @@ mod tests {
         assert!(wall.contains("data-custom-accent"));
         assert!(wall.contains("--calendar-accent:#446bdd"));
         assert_eq!(wall.matches(r#"class="legend""#).count(), 1);
+        assert!(wall.contains(concat!(
+            r#"class="wall-version">v"#,
+            env!("CARGO_PKG_VERSION")
+        )));
         let (heading, _) = wall
             .split_once(r#"<div class="board-heading">"#)
             .unwrap()
@@ -2015,11 +2899,11 @@ mod tests {
         )
         .await;
         assert_eq!(invalid_accent.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        let saved_accent = settings::Store::open(path.clone(), defaults.clone())
+        let saved_appearance = settings::Store::open(path.clone(), defaults.clone())
             .unwrap()
-            .config()
-            .calendar_accent
-            .unwrap();
+            .config();
+        assert!(saved_appearance.show_wall_version);
+        let saved_accent = saved_appearance.calendar_accent.unwrap();
         assert_eq!(saved_accent.as_str(), "#446bdd");
 
         let (display, weather) = tokio::join!(
@@ -2059,6 +2943,7 @@ mod tests {
         assert!(!wall.contains("data-custom-accent"));
         assert!(!wall.contains("--calendar-accent:"));
         assert!(!wall.contains(r#"href="/settings""#));
+        assert!(!wall.contains("wall-version"));
 
         let response = request(
             &app,
@@ -2198,6 +3083,7 @@ mod tests {
         let app = router(DisplayState {
             runtime: Arc::new(Mutex::new(Runtime {
                 navigation: remote::Navigation::default(),
+                parent: household::Sessions::default(),
                 google_sign_in: google::setup::SignIn::default(),
                 meals_directory: meals::directory(),
                 store,
@@ -2286,6 +3172,7 @@ mod tests {
         let app = router(DisplayState {
             runtime: Arc::new(Mutex::new(Runtime {
                 navigation: remote::Navigation::default(),
+                parent: household::Sessions::default(),
                 google_sign_in: google::setup::SignIn::default(),
                 meals_directory: meals::directory(),
                 store: settings::Store::open(path.clone(), defaults.clone()).unwrap(),
@@ -2666,6 +3553,7 @@ mod tests {
         let state = DisplayState {
             runtime: Arc::new(Mutex::new(Runtime {
                 navigation: remote::Navigation::default(),
+                parent: household::Sessions::default(),
                 google_sign_in: google::setup::SignIn::default(),
                 meals_directory: meals::directory(),
                 store,

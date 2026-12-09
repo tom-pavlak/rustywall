@@ -253,8 +253,12 @@ impl Menus<'_> {
 pub fn school_days(start: NaiveDate) -> [NaiveDate; 5] {
     let mut weekdays = (0..DAYS_PER_WEEK as u64)
         .map(|offset| start + Days::new(offset))
-        .filter(|date| date.weekday().num_days_from_monday() < 5);
+        .filter(|date| is_school_day(*date));
     std::array::from_fn(|_| weekdays.next().expect("five weekdays in a seven-day range"))
+}
+
+pub fn is_school_day(date: NaiveDate) -> bool {
+    date.weekday().num_days_from_monday() < 5
 }
 
 #[cfg(test)]

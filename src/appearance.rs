@@ -18,6 +18,7 @@ pub struct Settings {
     pub location: Option<Location>,
     pub typography: Typography,
     pub show_calendar_legend: bool,
+    pub show_wall_version: bool,
     pub calendar_accent: Option<String>,
 }
 

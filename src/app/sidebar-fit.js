@@ -12,7 +12,7 @@ function fitSidebar(sidebar, signal) {
     }));
     const today = modules.find(module => module.section.dataset.agendaModule === "today");
     const primary = today ?? modules[0];
-    const secondary = modules.find(module => module !== primary);
+    const remaining = modules.filter(module => module !== primary);
 
     function measure(module) {
         const top = module.section.getBoundingClientRect().top;
@@ -63,17 +63,18 @@ function fitSidebar(sidebar, signal) {
         for (const module of modules) measure(module);
         const space = sidebar.getBoundingClientRect().height;
         const gap = parseFloat(getComputedStyle(content).rowGap);
-        const reserve = secondary ? secondary.minimum + gap : 0;
-        // Keep space for an Upcoming summary when Today can still show an event.
-        const first = primary.rowEnds[0] ?? primary.bodyHeight;
-        const firstWithNotice = first + (primary.total > 1 ? primary.noticeHeight : 0);
-        const budget = space - reserve >= firstWithNotice ? space - reserve : space;
-        const primaryPlan = fit(primary, budget);
-        const secondaryBudget = primaryPlan ? space - primaryPlan.height - gap : space;
-        const secondaryPlan = secondary ? fit(secondary, secondaryBudget) : null;
-
-        show(primary, primaryPlan);
-        if (secondary) show(secondary, secondaryPlan);
+        let available = space;
+        const ordered = [primary, ...remaining];
+        for (const [index, module] of ordered.entries()) {
+            // Leave room for later summaries while the current card can show an event.
+            const reserve = ordered.slice(index + 1).reduce((sum, next) => sum + next.minimum + gap, 0);
+            const first = module.rowEnds[0] ?? module.bodyHeight;
+            const firstWithNotice = first + (module.total > 1 ? module.noticeHeight : 0);
+            const budget = available - reserve >= firstWithNotice ? available - reserve : available;
+            const plan = fit(module, budget);
+            if (plan) available -= plan.height + gap;
+            show(module, plan);
+        }
     }
 
     observeDisplayLayout(layout, [sidebar], signal);

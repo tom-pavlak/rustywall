@@ -1,4 +1,5 @@
 function fitWeeklyAgenda(agenda, signal) {
+    const menus = Array.from(agenda.querySelectorAll(".weekly-agenda-meals"));
     const cards = Array.from(agenda.querySelectorAll(".weekly-agenda-events"), list => {
         const dates = Array.from(list.querySelectorAll("[data-agenda-date]"));
         const groups = dates.length ? dates : [list];
@@ -42,6 +43,10 @@ function fitWeeklyAgenda(agenda, signal) {
     }
 
     function fit() {
+        for (const menu of menus) {
+            if (menu.scrollHeight > menu.clientHeight) menu.tabIndex = 0;
+            else menu.removeAttribute("tabindex");
+        }
         // Measure all cards before hiding rows, so resizing can reveal more events.
         for (const { dates, groups, more } of cards) {
             for (const date of dates) date.hidden = false;
@@ -68,5 +73,5 @@ function fitWeeklyAgenda(agenda, signal) {
         });
     }
 
-    observeDisplayLayout(fit, cards.map(({ body }) => body), signal);
+    observeDisplayLayout(fit, [...cards.map(({ body }) => body), ...menus], signal);
 }

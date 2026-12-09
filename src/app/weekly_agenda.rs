@@ -1,16 +1,29 @@
 use chrono::{Days, NaiveDate};
 use leptos::prelude::*;
 
-use crate::calendar::{DAYS_PER_WEEK, Day, Event, Week};
+use crate::{
+    calendar::{DAYS_PER_WEEK, Day, Event, Week},
+    display_names::Mappings,
+};
 
-use super::{event_color_style, sidebar};
+use super::{
+    event_color_style,
+    meals::{SchoolMenu, agenda_meals},
+    sidebar,
+};
 
-pub(super) fn view(weeks: &[Week], anchor: NaiveDate, today: NaiveDate) -> impl IntoView + use<> {
+pub(super) fn view(
+    weeks: &[Week],
+    anchor: NaiveDate,
+    today: NaiveDate,
+    schools: &[SchoolMenu<'_>],
+    names: &Mappings,
+) -> impl IntoView + use<> {
     let mut days = weeks.iter().flatten().skip_while(|day| day.date < anchor);
     let daily = days
         .by_ref()
         .take(DAYS_PER_WEEK)
-        .map(|day| daily_card(day, today))
+        .map(|day| daily_card(day, today, schools, names))
         .collect_view();
     let preview_days: Vec<_> = days.take(DAYS_PER_WEEK).collect();
     let preview = next_week(&preview_days, anchor + Days::new(DAYS_PER_WEEK as u64));
@@ -22,7 +35,12 @@ pub(super) fn view(weeks: &[Week], anchor: NaiveDate, today: NaiveDate) -> impl 
     }
 }
 
-fn daily_card(day: &Day, today: NaiveDate) -> impl IntoView + use<> {
+fn daily_card(
+    day: &Day,
+    today: NaiveDate,
+    schools: &[SchoolMenu<'_>],
+    names: &Mappings,
+) -> impl IntoView + use<> {
     let date = day.date;
     let weekday = date.format("%A").to_string();
     let weekday_label = weekday.clone();
@@ -47,7 +65,13 @@ fn daily_card(day: &Day, today: NaiveDate) -> impl IntoView + use<> {
             </ol>
         }
     });
-    card(heading, events, current, false)
+    card(
+        heading,
+        events,
+        agenda_meals(schools, date, names),
+        current,
+        false,
+    )
 }
 
 fn next_week(days: &[&Day], first: NaiveDate) -> impl IntoView + use<> {
@@ -77,6 +101,7 @@ fn next_week(days: &[&Day], first: NaiveDate) -> impl IntoView + use<> {
     card(
         view! { <h2>"Next week"</h2><span>{range}</span> },
         events,
+        None::<AnyView>,
         false,
         true,
     )
@@ -85,11 +110,14 @@ fn next_week(days: &[&Day], first: NaiveDate) -> impl IntoView + use<> {
 fn card(
     heading: impl IntoView,
     events: Option<impl IntoView>,
+    meals: Option<impl IntoView>,
     today: bool,
     preview: bool,
 ) -> impl IntoView {
+    let has_meals = meals.is_some();
     view! {
-        <section class="weekly-agenda-card" class:weekly-agenda-today=today class:weekly-agenda-preview=preview>
+        <section class="weekly-agenda-card" class:weekly-agenda-today=today class:weekly-agenda-preview=preview
+            class:weekly-agenda-with-meals=has_meals>
             <header class="weekly-agenda-heading">{heading}</header>
             <div class="weekly-agenda-body">
                 {if let Some(events) = events {
@@ -101,6 +129,7 @@ fn card(
                     view! { <p class="weekly-agenda-empty">"No events"</p> }.into_any()
                 }}
             </div>
+            {meals}
         </section>
     }
 }

@@ -16,9 +16,16 @@ pub enum Icon {
     Trash,
     Display,
     Agenda,
+    Star,
+    Chores,
 }
 
 pub fn icon(icon: Icon) -> impl IntoView {
+    let (fill, stroke) = if matches!(icon, Icon::Star) {
+        ("#f4bc48", "#91560c")
+    } else {
+        ("none", "currentColor")
+    };
     let (shape, detail) = match icon {
         Icon::Sun => (
             "M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
@@ -50,6 +57,14 @@ pub fn icon(icon: Icon) -> impl IntoView {
             "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2m5 14v3h6v-3",
             None,
         ),
+        Icon::Star => (
+            "m12 3 2.7 5.6 6.2.9-4.5 4.4 1.1 6.2L12 17.2l-5.5 2.9 1.1-6.2L3.1 9.5l6.2-.9z",
+            None,
+        ),
+        Icon::Chores => (
+            "m3 6 2 2 3-4m-5 8 2 2 3-4m-5 8 2 2 3-4m3-10h10m-10 6h10m-10 6h10",
+            None,
+        ),
         Icon::Agenda => ("M3 4h7v6H3zm11 0h7v6h-7zM3 14h7v6H3zm11 0h7v6h-7z", None),
         Icon::Back => ("M19 12H5m7-7-7 7 7 7", None),
         Icon::Plus => ("M12 5v14M5 12h14", None),
@@ -58,7 +73,7 @@ pub fn icon(icon: Icon) -> impl IntoView {
         Icon::Chevron => ("m6 9 6 6 6-6", None),
     };
     view! {
-        <svg class="line-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        <svg class="line-icon" viewBox="0 0 24 24" fill=fill stroke=stroke
             stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"
             aria-hidden="true" focusable="false">
             {detail}

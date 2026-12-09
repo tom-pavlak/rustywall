@@ -4,18 +4,14 @@ use leptos::prelude::*;
 use crate::{
     display_names::Mappings,
     feed::Source,
-    meals::{Kind, Menus, school_days},
+    meals::{Kind, Menus, is_school_day, school_days},
 };
 
 use super::icons::{Icon, icon};
 
-fn menu(source: Option<&Source>, date: NaiveDate, names: &Mappings) -> String {
-    let Some(source) = source else {
-        return String::new();
-    };
-    let Some(events) = source.data().and_then(|data| data.events.get(&date)) else {
-        return String::new();
-    };
+fn menu(source: Option<&Source>, date: NaiveDate, names: &Mappings) -> Option<String> {
+    let source = source?;
+    let events = source.data()?.events.get(&date)?;
     let mut menus = Vec::new();
     for title in events
         .iter()
@@ -26,68 +22,98 @@ fn menu(source: Option<&Source>, date: NaiveDate, names: &Mappings) -> String {
             menus.push(title);
         }
     }
-    menus.join(" · ")
+    (!menus.is_empty()).then(|| menus.join(" · "))
 }
 
-type Week = [(NaiveDate, String, String); 5];
+pub(super) struct SchoolMenu<'a> {
+    name: String,
+    breakfast: Option<&'a Source>,
+    lunch: Option<&'a Source>,
+    label: &'static str,
+}
 
-pub fn footer(
-    menus: &Menus<'_>,
-    start: NaiveDate,
-    today: NaiveDate,
-    names: &Mappings,
-) -> Option<impl IntoView + use<>> {
-    let mut schools = menus
+pub(super) fn school_menus<'a>(menus: &'a Menus<'_>) -> Vec<SchoolMenu<'a>> {
+    menus
         .schools
         .iter()
         .enumerate()
         .filter(|(_, school)| school.shown())
-        .peekable();
-    let (_, first) = schools.peek().copied()?;
+        .map(|(index, school)| SchoolMenu {
+            name: school.title(index),
+            breakfast: menus.source(school.breakfast.as_ref()),
+            lunch: menus.source(school.lunch.as_ref()),
+            label: match (&school.breakfast, &school.lunch) {
+                (Some(_), None) => Kind::Breakfast.school_label(),
+                (None, Some(_)) => Kind::Lunch.school_label(),
+                _ => "School meals",
+            },
+        })
+        .collect()
+}
+
+struct DayMenu {
+    breakfast: Option<String>,
+    lunch: Option<String>,
+}
+
+impl SchoolMenu<'_> {
+    fn on(&self, date: NaiveDate, names: &Mappings) -> DayMenu {
+        DayMenu {
+            breakfast: menu(self.breakfast, date, names),
+            lunch: menu(self.lunch, date, names),
+        }
+    }
+}
+
+type Week = [(NaiveDate, DayMenu); 5];
+
+pub(super) fn footer(
+    schools: &[SchoolMenu<'_>],
+    start: NaiveDate,
+    today: NaiveDate,
+    names: &Mappings,
+) -> Option<impl IntoView + use<>> {
+    let first = schools.first()?;
     let dates = school_days(start);
     let mut weeks: Vec<_> = schools
-        .by_ref()
-        .map(|(index, school)| {
-            let breakfast = menus.source(school.breakfast.as_ref());
-            let lunch = menus.source(school.lunch.as_ref());
+        .iter()
+        .map(|school| {
             (
-                school.title(index),
-                dates.map(|date| (date, menu(breakfast, date, names), menu(lunch, date, names))),
+                school.name.clone(),
+                dates.map(|date| (date, school.on(date, names))),
             )
         })
         .collect();
     let single = weeks.len() == 1;
-    let label = if single {
-        match (&first.breakfast, &first.lunch) {
-            (Some(_), None) => Kind::Breakfast.school_label(),
-            (None, Some(_)) => Kind::Lunch.school_label(),
-            _ => "School meals",
-        }
-    } else {
-        "School meals"
-    };
+    let label = if single { first.label } else { "School meals" };
     weeks.retain(|(_, week)| {
         week.iter()
-            .any(|(_, breakfast, lunch)| !breakfast.is_empty() || !lunch.is_empty())
+            .any(|(_, meals)| meals.breakfast.is_some() || meals.lunch.is_some())
     });
     let has_menus = !weeks.is_empty();
     let multiple = !single && has_menus;
+    let first_column = format!(
+        "--school-menu-first-column:{}",
+        weekday_column(start, dates[0])
+    );
     Some(view! {
         <footer class="school-meals" class:school-meals-multiple=multiple aria-label=label>
-            <div class="school-menu-content">
+            <div class="school-menu-content" style=first_column>
                 {if !has_menus {
                     view! { <p class="school-meals-empty">"No school menus for these dates."</p> }.into_any()
                 } else if single {
-                    week_list(weeks.pop().unwrap().1, Some(today)).into_any()
+                    week_list(weeks.pop().unwrap().1, start, Some(today)).into_any()
                 } else {
                     view! {
                         <ul class="school-menu-week school-menu-weekdays" role="list">
-                            {dates.into_iter().map(|date| view! { <li>{weekday(date, today)}</li> }).collect_view()}
+                            {dates.into_iter().map(|date| view! {
+                                <li style=format!("grid-column:{}", weekday_column(start, date))>{weekday(date, today)}</li>
+                            }).collect_view()}
                         </ul>
                         {weeks.into_iter().map(|(name, week)| view! {
                             <section class="school-menu-school">
                                 <h2>{name}</h2>
-                                {week_list(week, None)}
+                                {week_list(week, start, None)}
                             </section>
                         }).collect_view()}
                         <p class="school-meals-empty school-menu-overflow" hidden></p>
@@ -98,14 +124,19 @@ pub fn footer(
     })
 }
 
-fn week_list(week: Week, today: Option<NaiveDate>) -> impl IntoView {
+fn weekday_column(start: NaiveDate, date: NaiveDate) -> i64 {
+    (date - start).num_days() + 1
+}
+
+fn week_list(week: Week, start: NaiveDate, today: Option<NaiveDate>) -> impl IntoView {
     view! {
         <ul class="school-menu-week" role="list">
-            {week.into_iter().map(|(date, breakfast, lunch)| view! {
-                <li class="school-menu-day" aria-label=today.is_none().then(|| date.format("%A, %b %-d").to_string())>
+            {week.into_iter().map(|(date, meals)| view! {
+                <li class="school-menu-day" style=format!("grid-column:{}", weekday_column(start, date))
+                    aria-label=today.is_none().then(|| date.format("%A, %b %-d").to_string())>
                     {today.map(|today| weekday(date, today))}
-                    {meal(Kind::Breakfast, breakfast)}
-                    {meal(Kind::Lunch, lunch)}
+                    {meals.breakfast.map(|name| meal(Kind::Breakfast, name, None))}
+                    {meals.lunch.map(|name| meal(Kind::Lunch, name, None))}
                 </li>
             }).collect_view()}
         </ul>
@@ -120,21 +151,54 @@ fn weekday(date: NaiveDate, today: NaiveDate) -> impl IntoView {
     }
 }
 
-pub(super) fn meal(kind: Kind, name: String) -> Option<impl IntoView> {
-    (!name.is_empty()).then(|| {
-        let glyph = match kind {
-            Kind::Breakfast => Icon::Sun,
-            Kind::Lunch => Icon::Utensils,
-        };
-        view! {
-            <div class="school-menu-entry" data-meal=kind.key()>
-                {icon(glyph)}
-                <span class="school-menu-name">
-                    <span class="school-menu-category">{kind.label()}" "</span>{name}
-                </span>
-            </div>
+pub(super) fn agenda_meals(
+    schools: &[SchoolMenu<'_>],
+    date: NaiveDate,
+    names: &Mappings,
+) -> Option<impl IntoView + use<>> {
+    if !is_school_day(date) {
+        return None;
+    }
+    let multiple = schools.len() > 1;
+    let mut breakfast = Vec::new();
+    let mut lunch = Vec::new();
+    for school in schools {
+        let day = school.on(date, names);
+        if let Some(name) = day.breakfast {
+            breakfast.push(meal(
+                Kind::Breakfast,
+                name,
+                multiple.then(|| school.name.clone()),
+            ));
         }
+        if let Some(name) = day.lunch {
+            lunch.push(meal(
+                Kind::Lunch,
+                name,
+                multiple.then(|| school.name.clone()),
+            ));
+        }
+    }
+    (!breakfast.is_empty() || !lunch.is_empty()).then(|| view! {
+        <section class="weekly-agenda-meals" aria-label="School meals">{breakfast}{lunch}</section>
     })
+}
+
+pub(super) fn meal(kind: Kind, name: String, school: Option<String>) -> impl IntoView {
+    let glyph = match kind {
+        Kind::Breakfast => Icon::Sun,
+        Kind::Lunch => Icon::Utensils,
+    };
+    view! {
+        <div class="school-menu-entry" data-meal=kind.key()>
+            {icon(glyph)}
+            <span class="school-menu-name">
+                <span class="school-menu-category">{kind.label()}" "</span>
+                {school.map(|school| format!("{school}: "))}
+                {name}
+            </span>
+        </div>
+    }
 }
 
 #[cfg(test)]
@@ -199,7 +263,7 @@ END:VCALENDAR
             ..Menus::default()
         };
         let wall = |start, today| {
-            footer(&meals, start, today, &Mappings::default())
+            footer(&school_menus(&meals), start, today, &Mappings::default())
                 .unwrap()
                 .to_html()
         };
@@ -207,6 +271,16 @@ END:VCALENDAR
         assert!(friday.contains("Friday · Nov 20</time>"));
         assert_eq!(friday.matches(r#"aria-current="date""#).count(), 1);
         assert!(friday.contains("Friday title"));
+        let column = |html: &str, date: &str| {
+            let (attributes, _) = html
+                .split(r#"<li class="school-menu-day""#)
+                .skip(1)
+                .filter_map(|cell| cell.split_once('>'))
+                .find(|(_, body)| body.contains(&format!(r#"<time datetime="{date}""#)))
+                .unwrap();
+            attributes.trim().to_owned()
+        };
+        assert!(column(&friday, "2026-11-16").contains("grid-column:2"));
         assert!(!friday.contains("Lakeside"));
         assert!(!friday.contains("Ignored description"));
         assert!(!friday.contains("Monday, first line"));
@@ -237,6 +311,8 @@ END:VCALENDAR
         assert!(rolling.contains("Monday · Nov 30</time>"));
         assert!(rolling.contains("Tuesday · Dec 1</time>"));
         assert!(rolling.contains("Later breakfast"));
+        assert!(column(&rolling, "2026-11-25").contains("grid-column:1"));
+        assert!(column(&rolling, "2026-11-30").contains("grid-column:6"));
         assert!(!rolling.contains("Monday, first line"));
         assert!(!rolling.contains("Saturday") && !rolling.contains("Sunday"));
         assert!(wall(december(6), december(6)).contains("No school menus for these dates."));
@@ -248,11 +324,11 @@ END:VCALENDAR
         };
         let both = [schools[0].clone(), second];
         let holiday = footer(
-            &Menus {
+            &school_menus(&Menus {
                 schools: &both,
                 feeds: &feeds,
                 ..Menus::default()
-            },
+            }),
             december(6),
             december(6),
             &Mappings::default(),

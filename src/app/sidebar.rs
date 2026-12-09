@@ -20,17 +20,24 @@ pub(super) fn panel(
     settings: Sidebar,
     modules: SidebarModules,
     now: DateTime<Local>,
+    household: Option<&super::HouseholdSidebar>,
 ) -> Option<impl IntoView + use<>> {
-    modules.has_calendar_modules().then(|| {
+    (modules.has_calendar_modules() || household.is_some()).then(|| {
         let today = modules
             .today
             .then(|| today_module(weeks, &now, settings.show_elapsed).into_any());
         let upcoming = modules
             .upcoming
             .then(|| upcoming_module(weeks, now.date_naive(), settings.lookahead).into_any());
+        let chores = household
+            .and_then(|sidebar| sidebar.chores.as_ref())
+            .map(|view| super::chores::wall(view, MAX_ROWS).into_any());
+        let goals = household
+            .and_then(|sidebar| sidebar.goals.as_ref())
+            .map(|view| super::rewards::wall(view, MAX_ROWS).into_any());
         let modules = match settings.order {
-            SidebarOrder::TodayFirst => [today, upcoming],
-            SidebarOrder::UpcomingFirst => [upcoming, today],
+            SidebarOrder::TodayFirst => [today, upcoming, chores, goals],
+            SidebarOrder::UpcomingFirst => [upcoming, today, chores, goals],
         };
         view! {
             <aside class="agenda" aria-label="Sidebar">
@@ -137,7 +144,7 @@ fn sorted_rows<'a>(rows: impl Iterator<Item = Row<'a>>, limit: usize) -> (Vec<Ro
     (rows, total)
 }
 
-fn module<V: IntoView + 'static>(
+pub(super) fn module<V: IntoView + 'static>(
     kind: &'static str,
     title: &'static str,
     total: usize,

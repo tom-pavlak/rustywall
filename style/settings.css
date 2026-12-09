@@ -70,14 +70,14 @@
 .settings-section-body > *, .settings-row-text > * { min-inline-size: 0; }
 
 .settings :is(.settings-form, .settings-field, .settings-group, .settings-connection-form,
-    .calendar-edit-form, .countdown-appearance-form,
+    .calendar-edit-form, .countdown-appearance-form, .household-settings,
     .settings-event-picker, #google-calendars, #display-name-fields) {
     display: grid;
     gap: var(--gap-control);
 }
 .settings :is(.settings-form, .settings-group, .settings-connection-form, .calendar-edit-form,
-    .countdown-appearance-form, .settings-event-picker) { gap: 0.875rem; }
-.settings .settings-field { display: grid; gap: 0.3rem; }
+    .countdown-appearance-form, .household-settings, .settings-event-picker) { gap: 0.875rem; }
+.settings :is(.settings-field, .household-field) { display: grid; gap: 0.3rem; }
 .settings-group + .settings-group,
 .settings-group[data-separated], .settings-form[data-separated] {
     padding-block-start: var(--gap-group);
@@ -146,6 +146,7 @@
     border: 1px solid color-mix(in srgb, var(--ink) 24%, transparent);
     border-radius: 0.3125rem;
 }
+.settings-record-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.55rem; }
 .calendar-status { color: var(--muted); }
 .calendar-status-synced { color: var(--online); }
 .calendar-status-problem { color: var(--offline); }
@@ -492,3 +493,8 @@
     opacity: 0;
 }
 .weather-nws-options, .settings-legend { min-inline-size: 0; }
+.settings-form:not(:has([name="earn_stars"]:checked)) .rewards-option,
+.reward-editor:not(:has([name="eligibility"] option[value="specific"]:checked)) .reward-eligibility {
+    display: none;
+}
+.settings .reward-history-row { padding-block: 0.55rem; }

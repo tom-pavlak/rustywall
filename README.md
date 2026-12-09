@@ -100,7 +100,7 @@ If your calendar provider gives you a subscription link, open **Settings → Cal
 1. In **Settings → School menus → Meal feeds → Add meal feed**, paste the provider's HTTPS or `webcal://` iCalendar feed and click **Add feed**. For a local file, put it in `~/.local/share/rustywall/data/meals/` on the Pi and enter its filename, such as `lunch.ics`.
 2. Under **Add school**, enter the school name and select its **Breakfast** and **Lunch** feeds. You can also select an existing calendar source. Click **Add school**, or **Save school** when editing an existing menu.
 
-School menus follow the first week shown in Calendar or the seven daily cards in Agenda. Use Previous and Next on the display remote to browse menus alongside calendar events.
+Calendar shows school menus beneath the weekday columns of its first displayed week. Agenda shows meals at the bottom of each daily card. Use Previous and Next on the display remote to browse menus alongside calendar events.
 
 Use **Meal feeds → Remove feed** to stop importing a feed and clear its school assignments. A feed also connected under **Calendar sources** stays available to school menus through that connection. Local `.ics` files stay on disk.
 
@@ -176,6 +176,20 @@ sudo tailscale serve --bg --https=8443 --set-path=/remote http://127.0.0.1:3030/
 Use the printed HTTPS address ending in `/remote`. Settings remain available through your existing local or administrative access.
 
 Use **Add to Home Screen** from your phone’s browser while the remote is open to save a shortcut that opens the remote directly.
+
+## Set up household chores
+
+Enable chores and, optionally, stars in **Settings → Household & chores**. Use **Settings → Sidebar** to choose whether chores appear in Calendar, Agenda, or both. Then open **Chores → Manage** on the remote to add household members, set chore schedules, and choose how many stars a chore earns. Assign a chore to **Anyone** to let members claim it.
+
+To require a parent PIN, open protected Settings and choose **Household & chores → Parent PIN → Configure**. The PIN works over localhost HTTP, including an SSH tunnel, and over Tailscale Serve HTTPS. Parent mode locks after 15 minutes or when you tap **Done**. The server accepts five PIN submissions per 60-second window across all remotes. Keep the full-site HTTPS address restricted to administrators and share the remote-only Serve address with household members. With the PIN off, anyone who can open that remote can use Manage.
+
+Daily and selected-day chores renew at midnight in the display’s local timezone. Weekly chores renew on Sunday, alongside the calendar’s week boundary. One-time chores stay open until completed. The local `rustywall-chores.json` file sits alongside the settings file and contains the household configuration, claims, completion history, and star ledger. Back it up with the rest of your data.
+
+### Set up rewards and goals
+
+With stars enabled, use **Manage → Manage stars** on the remote to award or remove stars. Turn on **Enable rewards** in **Settings → Household & chores** to add rewards or a family goal from **Manage**. Chore earnings and manual awards automatically advance the unfinished family goal. Members keep those stars and can choose a personal goal or spend them in **Rewards**. Use **Recent activity** in **Manage** to review and reverse accidental awards or redemptions.
+
+Use **Settings → Sidebar** to show **Reward goals** in Calendar, Agenda, or both. The sidebar uses 16% of the display area for chores and reward goals, and 20% when it includes Today or Upcoming. The wall shows active goals and keeps an achieved family goal visible until it is cleared or replaced. Turning rewards or stars off preserves reward definitions, goals, and history in the household file.
 
 ## Maintenance
 

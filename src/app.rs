@@ -1,8 +1,10 @@
+pub(crate) mod chores;
 mod countdowns;
 pub mod display_names;
 mod icons;
 mod meals;
 pub mod remote;
+pub(crate) mod rewards;
 pub mod settings;
 mod sidebar;
 mod weather;
@@ -109,7 +111,19 @@ pub fn page(
     meals: &Menus<'_>,
     rules: &Mappings,
     custom_legend: Option<&[LegendPreference]>,
+    household: &crate::chores::Household,
 ) -> impl IntoView + use<> {
+    let today = now.date_naive();
+    let modules = sidebar.modules(appearance.display_mode);
+    let chores = (household.available() && modules.chores)
+        .then(|| household.view(today))
+        .flatten();
+    let goals = modules.rewards.then(|| household.reward_goals()).flatten();
+    let household_sidebar = (chores.is_some() || goals.is_some()).then(|| HouseholdSidebar {
+        version: household.tag(today),
+        chores,
+        goals,
+    });
     page_at_period(
         sources,
         forecast,
@@ -123,6 +137,7 @@ pub fn page(
         meals,
         rules,
         custom_legend,
+        household_sidebar.as_ref(),
     )
 }
 
@@ -188,7 +203,14 @@ fn page_at_with_colors(
         meals,
         rules,
         custom_legend,
+        None,
     )
+}
+
+struct HouseholdSidebar {
+    version: String,
+    chores: Option<crate::chores::View>,
+    goals: Option<crate::rewards::Goals>,
 }
 
 fn page_at_period(
@@ -204,6 +226,7 @@ fn page_at_period(
     meals: &Menus<'_>,
     rules: &Mappings,
     custom_legend: Option<&[LegendPreference]>,
+    household: Option<&HouseholdSidebar>,
 ) -> impl IntoView + use<> {
     let seconds_to_next_minute = 60 - now.second();
     let loading = sources
@@ -325,6 +348,7 @@ fn page_at_period(
     let countdowns = countdown::for_display(selections, sources, &now);
     display_page(
         weeks,
+        household,
         sidebar_weeks.as_ref(),
         anchor,
         forecast,
@@ -360,6 +384,7 @@ pub fn google_preview(
     display_page(
         weeks,
         None,
+        None,
         now.date_naive(),
         (&WeatherSnapshot::Unavailable, TemperatureUnit::Fahrenheit),
         now,
@@ -388,6 +413,7 @@ fn apply_colors(events: &mut [Event], date: NaiveDate, colors: &DayColors) {
 
 fn display_page<const N: usize>(
     weeks: [Week; N],
+    household: Option<&HouseholdSidebar>,
     sidebar_weeks: Option<&[Week; N]>,
     anchor: NaiveDate,
     forecast: (&WeatherSnapshot, TemperatureUnit),
@@ -408,6 +434,7 @@ fn display_page<const N: usize>(
     let modules = sidebar.modules(display_mode);
     let wrap_event_titles = is_calendar && wrap_event_titles;
     let accent = appearance.calendar_accent.as_deref();
+    let show_wall_version = appearance.show_wall_version;
     let appearance = appearance.at(now);
     let CalendarHeader {
         refresh,
@@ -421,28 +448,44 @@ fn display_page<const N: usize>(
         appearance.warmth,
         typography_style(typography),
     );
-    let with_sidebar = modules.has_calendar_modules();
     if let Some(accent) = accent {
         board_style.push_str(&format!(";--calendar-accent:{accent}"));
     }
+    let agenda_panel = sidebar::panel(
+        sidebar_weeks.unwrap_or(&weeks),
+        sidebar,
+        modules,
+        now,
+        household,
+    );
+    let with_sidebar = agenda_panel.is_some();
     if with_sidebar {
-        board_style.push_str(&format!(";--sidebar-width:{}%", sidebar.width));
+        let width = if modules.has_calendar_modules() {
+            20
+        } else {
+            16
+        };
+        board_style.push_str(&format!(";--sidebar-width:{width}%"));
     }
-    let agenda_panel = sidebar::panel(sidebar_weeks.unwrap_or(&weeks), sidebar, modules, now);
+    let schools = meals::school_menus(meals);
     let (content, fit) = match display_mode {
         DisplayMode::Calendar => {
             let (calendar, fit) =
                 calendar_grid(&weeks, typography, with_sidebar, wrap_event_titles, today);
-            (calendar.into_any(), fit)
+            let start = weeks.first().map_or(display_start, |week| week[0].date);
+            let footer = meals::footer(&schools, start, today, names);
+            (
+                view! { <div class="calendar-layout">{calendar}{footer}</div> }.into_any(),
+                fit,
+            )
         }
         DisplayMode::Agenda => (
-            weekly_agenda::view(&weeks, anchor, today).into_any(),
+            weekly_agenda::view(&weeks, anchor, today, &schools, names).into_any(),
             String::new(),
         ),
     };
     let weather_panel = weather::panel(forecast.0, now, forecast.1);
     let countdown_panel = countdowns::panel(countdowns, now, names);
-    let meals_footer = meals::footer(meals, display_start, today, names);
 
     view! {
         <!DOCTYPE html>
@@ -469,6 +512,7 @@ fn display_page<const N: usize>(
             <body class="wall-display">
                 <main class="board" class:board-with-sidebar=with_sidebar
                     data-display-mode=display_mode.key()
+                    data-household-version=household.map(|sidebar| sidebar.version.clone())
                     data-display-start=display_start.to_string()
                     data-background=appearance.background data-season=appearance.season
                     data-light=appearance.light style=board_style
@@ -489,7 +533,9 @@ fn display_page<const N: usize>(
                     </header>
                     {content}
                     {agenda_panel}
-                    {meals_footer}
+                    {show_wall_version.then(|| view! {
+                        <small class="wall-version">{concat!("v", env!("CARGO_PKG_VERSION"))}</small>
+                    })}
                 </main>
             </body>
         </html>
@@ -511,12 +557,16 @@ fn calendar_grid<const N: usize>(
     );
     let layouts = weeks.each_ref().map(layout_week);
     let fit = week_fit_rules(&layouts, grid);
+    let weekdays = weeks.first().map_or(WEEKDAYS, |week| {
+        week.each_ref()
+            .map(|day| WEEKDAYS[day.date.weekday().num_days_from_sunday() as usize])
+    });
     let content = view! {
         <div class="calendar-viewport" role="region" aria-label="Rolling calendar" tabindex="0" style=dimensions
             data-wrap-event-titles=wrap_event_titles.then_some("")>
             <div class="calendar-grid">
                 <div class="weekdays" aria-hidden="true">
-                    {WEEKDAYS.into_iter().map(|day| view! {
+                    {weekdays.into_iter().map(|day| view! {
                         {if with_sidebar || typography.calendar.factor() > 1.0 {
                             view! {
                                 <span>
@@ -656,7 +706,7 @@ fn typography_preview(typography: Typography, now: DateTime<Local>) -> impl Into
             <div class="board-header">{board_heading(now, true, Vec::new())}</div>
             <div class="agenda">{sidebar::today_module(&weeks, &now, true)}</div>
             <ul class="calendar-grid" role="list">{event}</ul>
-            <div class="school-meals">{meals::meal(crate::meals::Kind::Lunch, "Pasta and roasted vegetables".into())}</div>
+            <div class="school-meals">{meals::meal(crate::meals::Kind::Lunch, "Pasta and roasted vegetables".into(), None)}</div>
         </div>
     }
 }
@@ -1147,6 +1197,218 @@ END:VCALENDAR
     }
 
     #[test]
+    fn school_meals_follow_dated_cards_and_stay_inside_the_calendar_column() {
+        use crate::{
+            appearance::Lighting,
+            chores::{Definition, Household, Member, Repeat},
+            feed::SourceId,
+            meals::School,
+            settings::SidebarModules,
+        };
+
+        let now = Local.with_ymd_and_hms(2026, 12, 30, 8, 0, 0).unwrap();
+        let today = now.date_naive();
+        let feed = |name: &str, entries: &[(&str, &str)]| {
+            let mut input = String::from("BEGIN:VCALENDAR\nVERSION:2.0\n");
+            for (index, (date, title)) in entries.iter().enumerate() {
+                input.push_str(&format!(
+                    "BEGIN:VEVENT\nUID:{index}\nDTSTART;VALUE=DATE:{date}\nSUMMARY:{title}\nEND:VEVENT\n"
+                ));
+            }
+            input.push_str("END:VCALENDAR\n");
+            Source {
+                id: SourceId::Ics(name.into()),
+                snapshot: Snapshot::loaded(Arc::new(
+                    ics::parse(
+                        input.as_bytes(),
+                        today - Days::new(7),
+                        today + Days::new(14),
+                    )
+                    .unwrap(),
+                )),
+                label: None,
+                fallback_name: None,
+                custom_color: None,
+            }
+        };
+        let events = [feed("events", &[("20261230", "Concert rehearsal"); 9])];
+        let school_sources = [
+            feed(
+                "breakfast",
+                &[(
+                    "20261230",
+                    "Blueberry pancakes with cinnamon apples and vanilla yogurt",
+                )],
+            ),
+            feed(
+                "lunch",
+                &[
+                    ("20261230", "Tomato soup"),
+                    ("20270102", "Weekend entry"),
+                    ("20270104", "Pasta"),
+                ],
+            ),
+            feed("west_lunch", &[("20261231", "Vegetable wraps")]),
+        ];
+        let schools = [
+            School {
+                id: "east".into(),
+                name: "East School".into(),
+                enabled: true,
+                breakfast: Some(school_sources[0].id.clone()),
+                lunch: Some(school_sources[1].id.clone()),
+            },
+            School {
+                id: "west".into(),
+                name: "West School".into(),
+                enabled: true,
+                breakfast: None,
+                lunch: Some(school_sources[2].id.clone()),
+            },
+        ];
+        let menus = Menus {
+            schools: &schools,
+            calendars: &[],
+            feeds: &school_sources,
+        };
+        let mut household = Household::default();
+        household.set_options(true, true, true);
+        household.members.push(Member {
+            id: "member".into(),
+            name: "Lucy".into(),
+            color: "#a84bd1".into(),
+        });
+        household.definitions.push(Definition {
+            id: "dishwasher".into(),
+            title: "Empty the dishwasher".into(),
+            assigned: Some("member".into()),
+            repeat: Repeat::Daily,
+            days: 0,
+            stars: 2,
+            enabled: true,
+        });
+        household.administer_rewards(
+            serde_json::from_value(serde_json::json!({ "action": "save_family", "title": "Family outing", "value": 20 })).unwrap(),
+            now.to_utc(),
+        ).unwrap();
+        let render = |display_mode, modules, lighting, anchor, menus: &Menus<'_>| {
+            page(
+                &events,
+                now,
+                anchor,
+                (&WeatherSnapshot::Unavailable, TemperatureUnit::Fahrenheit),
+                AppearanceSettings {
+                    display_mode,
+                    lighting,
+                    typography: Typography {
+                        school_menus: 125.try_into().unwrap(),
+                        ..Typography::default()
+                    },
+                    ..AppearanceSettings::default()
+                },
+                Sidebar {
+                    calendar: modules,
+                    agenda: modules,
+                    ..Sidebar::default()
+                },
+                false,
+                &Selections::new(),
+                None,
+                menus,
+                &Mappings::default(),
+                None,
+                &household,
+            )
+            .to_html()
+        };
+        let off = SidebarModules::default();
+        let chores = SidebarModules {
+            chores: true,
+            ..off
+        };
+        let rewards = SidebarModules {
+            rewards: true,
+            ..off
+        };
+        let chores_and_rewards = SidebarModules {
+            chores: true,
+            ..rewards
+        };
+        let today_and_chores = SidebarModules {
+            today: true,
+            ..chores
+        };
+        let upcoming = SidebarModules {
+            today: true,
+            upcoming: true,
+            ..off
+        };
+        for (modules, width) in [
+            (off, None),
+            (chores, Some(16)),
+            (rewards, Some(16)),
+            (chores_and_rewards, Some(16)),
+            (today_and_chores, Some(20)),
+            (upcoming, Some(20)),
+        ] {
+            let html = render(DisplayMode::Calendar, modules, Lighting::Day, today, &menus);
+            if let Some(width) = width {
+                assert!(html.contains(&format!("--sidebar-width:{width}%")));
+            } else {
+                assert!(!html.contains("--sidebar-width"));
+            }
+            let (calendar, rest) = html
+                .split_once(r#"<div class="calendar-layout">"#)
+                .unwrap()
+                .1
+                .split_once("</footer></div>")
+                .unwrap();
+            assert!(calendar.contains(r#"class="calendar-viewport""#));
+            assert!(calendar.contains(r#"class="school-meals school-meals-multiple""#));
+            assert!(calendar.split('<').any(|tag| tag.starts_with("li ")
+                && tag.contains("grid-column:4")
+                && tag.contains(r#"aria-label="Wednesday, Dec 30""#)));
+            assert!(!calendar.contains("Weekend entry"));
+            assert!(!calendar.contains("Pasta"));
+            assert_eq!(rest.contains(r#"aria-label="Sidebar""#), modules != off);
+            assert_eq!(rest.contains("Empty the dishwasher"), modules.chores);
+            assert_eq!(rest.contains("Family outing"), modules.rewards);
+        }
+
+        for (modules, lighting) in [(off, Lighting::Day), (chores_and_rewards, Lighting::Night)] {
+            let html = render(DisplayMode::Agenda, modules, lighting, today, &menus);
+            assert!(!html.contains("<footer class=\"school-meals"));
+            let (_, agenda) = html.split_once(r#"aria-label="Weekly agenda""#).unwrap();
+            let card = |date: &str| {
+                agenda
+                    .split(r#"<section class="weekly-agenda-card"#)
+                    .find(|card| card.contains(&format!(r#"datetime="{date}""#)))
+                    .unwrap()
+            };
+            let busy = card("2026-12-30");
+            let breakfast = busy.find("Blueberry pancakes").unwrap();
+            let lunch = busy.find("Tomato soup").unwrap();
+            assert_eq!(busy.matches("Concert rehearsal").count(), 9);
+            assert!(busy.find("Concert rehearsal").unwrap() < breakfast && breakfast < lunch);
+            let lunch_only = card("2026-12-31");
+            assert!(lunch_only.contains("Vegetable wraps"));
+            assert!(lunch_only.contains("No events"));
+            assert!(!lunch_only.contains(r#"data-meal="breakfast""#));
+            assert!(!card("2027-01-01").contains("weekly-agenda-meals"));
+            assert!(!card("2027-01-02").contains("weekly-agenda-meals"));
+            assert!(card("2027-01-04").contains("Pasta"));
+        }
+        let disabled = render(
+            DisplayMode::Agenda,
+            off,
+            Lighting::Day,
+            today,
+            &Menus::default(),
+        );
+        assert!(!disabled.contains("weekly-agenda-meals"));
+    }
+
+    #[test]
     fn renders_feed_only_and_escapes_event_text() {
         let today = Local::now().date_naive();
         let calendar = format!(
@@ -1168,6 +1430,7 @@ END:VCALENDAR
             &Menus::default(),
             &Mappings::default(),
             None,
+            &crate::chores::Household::default(),
         )
         .to_html();
         assert!(!html.contains("source-label"));
