@@ -15,6 +15,7 @@ pub enum Icon {
     Pencil,
     Trash,
     Display,
+    Home,
     Agenda,
     Star,
     Chores,
@@ -53,6 +54,7 @@ pub fn icon(icon: Icon) -> impl IntoView {
             None,
         ),
         Icon::Text => ("M4 7h16M4 12h12m-12 5h8", None),
+        Icon::Home => ("M3 11 12 4l9 7m-2-1v10h-5v-6h-4v6H5V10", None),
         Icon::Display => (
             "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2m5 14v3h6v-3",
             None,

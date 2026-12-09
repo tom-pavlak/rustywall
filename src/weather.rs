@@ -181,7 +181,7 @@ pub enum Sky {
 }
 
 impl Sky {
-    fn from_summary(summary: &str) -> Self {
+    pub(crate) fn from_summary(summary: &str) -> Self {
         let summary = summary.to_ascii_lowercase();
         let has = |terms: &[&str]| terms.iter().any(|term| summary.contains(term));
         if has(&["thunder"]) {

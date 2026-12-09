@@ -7,6 +7,7 @@ pub mod remote;
 pub(crate) mod rewards;
 pub mod settings;
 mod sidebar;
+pub mod tablet;
 mod weather;
 mod weekly_agenda;
 
@@ -46,6 +47,8 @@ const EVENT_ROW_GAP: f32 = 0.24;
 const MIN_EVENT_SLOTS: usize = 2;
 pub const DISPLAY_SCRIPT: &str = concat!(
     "(() => {\n",
+    include_str!("app/observe-layout.js"),
+    "\n",
     include_str!("app/event-title-wrap.js"),
     "\n",
     include_str!("app/sidebar-fit.js"),
@@ -98,21 +101,38 @@ struct LegendEntry {
     accent: Option<String>,
 }
 
+pub struct DisplayData<'a> {
+    pub sources: &'a [Source],
+    pub forecast: (&'a WeatherSnapshot, TemperatureUnit),
+    pub appearance: AppearanceSettings,
+    pub sidebar: Sidebar,
+    pub wrap_event_titles: bool,
+    pub selections: &'a Selections,
+    pub colors: Option<&'a DayColors>,
+    pub meals: &'a Menus<'a>,
+    pub names: &'a Mappings,
+    pub custom_legend: Option<&'a [LegendPreference]>,
+    pub household: &'a crate::chores::Household,
+}
+
 pub fn page(
-    sources: &[Source],
+    data: DisplayData<'_>,
     now: DateTime<Local>,
     anchor: NaiveDate,
-    forecast: (&WeatherSnapshot, TemperatureUnit),
-    appearance: AppearanceSettings,
-    sidebar: Sidebar,
-    wrap_event_titles: bool,
-    selections: &Selections,
-    colors: Option<&DayColors>,
-    meals: &Menus<'_>,
-    rules: &Mappings,
-    custom_legend: Option<&[LegendPreference]>,
-    household: &crate::chores::Household,
 ) -> impl IntoView + use<> {
+    let DisplayData {
+        sources,
+        forecast,
+        appearance,
+        sidebar,
+        wrap_event_titles,
+        selections,
+        colors,
+        meals,
+        names,
+        custom_legend,
+        household,
+    } = data;
     let today = now.date_naive();
     let modules = sidebar.modules(appearance.display_mode);
     let chores = (household.available() && modules.chores)
@@ -135,7 +155,7 @@ pub fn page(
         wrap_event_titles,
         selections,
         meals,
-        rules,
+        names,
         custom_legend,
         household_sidebar.as_ref(),
     )
@@ -228,6 +248,45 @@ fn page_at_period(
     custom_legend: Option<&[LegendPreference]>,
     household: Option<&HouseholdSidebar>,
 ) -> impl IntoView + use<> {
+    let events_on = display_events(sources, colors, rules, appearance.display_mode);
+    let weeks = rolling_weeks(anchor, &events_on);
+    let sidebar_weeks = (sidebar
+        .modules(appearance.display_mode)
+        .has_calendar_modules()
+        && anchor != now.date_naive())
+    .then(|| rolling_weeks(now.date_naive(), events_on));
+    let header = calendar_header(
+        sources,
+        meals,
+        now,
+        appearance.show_calendar_legend,
+        custom_legend,
+    );
+    let countdowns = countdown::for_display(selections, sources, &now);
+    display_page(
+        weeks,
+        household,
+        sidebar_weeks.as_ref(),
+        anchor,
+        forecast,
+        now,
+        header,
+        appearance,
+        sidebar,
+        wrap_event_titles,
+        &countdowns,
+        meals,
+        rules,
+    )
+}
+
+fn calendar_header(
+    sources: &[Source],
+    meals: &Menus<'_>,
+    now: DateTime<Local>,
+    show_legend: bool,
+    custom_legend: Option<&[LegendPreference]>,
+) -> CalendarHeader {
     let seconds_to_next_minute = 60 - now.second();
     let loading = sources
         .iter()
@@ -287,8 +346,26 @@ fn page_at_period(
     } else {
         None
     };
-    let events_on = |date| {
-        if samples {
+    CalendarHeader {
+        refresh: Some(refresh),
+        source_label,
+        issues: (!issues.is_empty()).then_some(issues),
+        legend: if show_legend {
+            legend_entries(sources, custom_legend)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn display_events<'a>(
+    sources: &'a [Source],
+    colors: Option<&'a DayColors>,
+    rules: &'a Mappings,
+    mode: DisplayMode,
+) -> impl Fn(NaiveDate) -> Vec<Event> + 'a {
+    move |date| {
+        if sources.is_empty() {
             return sample_events(date);
         }
         let mut events: Vec<_> = sources
@@ -321,46 +398,14 @@ fn page_at_period(
             })
             .flatten()
             .collect();
-        match appearance.display_mode {
+        match mode {
             DisplayMode::Calendar => sort_events(&mut events),
             DisplayMode::Agenda => {
                 events.sort_by(|a, b| a.chronological_key().cmp(&b.chronological_key()));
             }
         }
         events
-    };
-    let weeks = rolling_weeks(anchor, &events_on);
-    let sidebar_weeks = (sidebar
-        .modules(appearance.display_mode)
-        .has_calendar_modules()
-        && anchor != now.date_naive())
-    .then(|| rolling_weeks(now.date_naive(), events_on));
-    let header = CalendarHeader {
-        refresh: Some(refresh),
-        source_label,
-        issues: (!issues.is_empty()).then_some(issues),
-        legend: if appearance.show_calendar_legend {
-            legend_entries(sources, custom_legend)
-        } else {
-            Vec::new()
-        },
-    };
-    let countdowns = countdown::for_display(selections, sources, &now);
-    display_page(
-        weeks,
-        household,
-        sidebar_weeks.as_ref(),
-        anchor,
-        forecast,
-        now,
-        header,
-        appearance,
-        sidebar,
-        wrap_event_titles,
-        &countdowns,
-        meals,
-        rules,
-    )
+    }
 }
 
 #[cfg(feature = "google-validation")]
@@ -442,15 +487,7 @@ fn display_page<const N: usize>(
         issues,
         legend,
     } = header;
-    let mut board_style = format!(
-        "--scenery-shade:{:.3};--scenery-warmth:{:.1}%;{}",
-        appearance.shade,
-        appearance.warmth,
-        typography_style(typography),
-    );
-    if let Some(accent) = accent {
-        board_style.push_str(&format!(";--calendar-accent:{accent}"));
-    }
+    let mut board_style = board_style(&appearance, typography, accent);
     let agenda_panel = sidebar::panel(
         sidebar_weeks.unwrap_or(&weeks),
         sidebar,
@@ -468,22 +505,17 @@ fn display_page<const N: usize>(
         board_style.push_str(&format!(";--sidebar-width:{width}%"));
     }
     let schools = meals::school_menus(meals);
-    let (content, fit) = match display_mode {
-        DisplayMode::Calendar => {
-            let (calendar, fit) =
-                calendar_grid(&weeks, typography, with_sidebar, wrap_event_titles, today);
-            let start = weeks.first().map_or(display_start, |week| week[0].date);
-            let footer = meals::footer(&schools, start, today, names);
-            (
-                view! { <div class="calendar-layout">{calendar}{footer}</div> }.into_any(),
-                fit,
-            )
-        }
-        DisplayMode::Agenda => (
-            weekly_agenda::view(&weeks, anchor, today, &schools, names).into_any(),
-            String::new(),
-        ),
-    };
+    let (content, fit) = calendar_content(
+        &weeks,
+        display_mode,
+        anchor,
+        today,
+        typography,
+        with_sidebar,
+        wrap_event_titles,
+        &schools,
+        names,
+    );
     let weather_panel = weather::panel(forecast.0, now, forecast.1);
     let countdown_panel = countdowns::panel(countdowns, now, names);
 
@@ -542,12 +574,67 @@ fn display_page<const N: usize>(
     }
 }
 
+fn board_style(
+    appearance: &crate::appearance::Appearance,
+    typography: Typography,
+    accent: Option<&str>,
+) -> String {
+    let mut style = format!(
+        "--scenery-shade:{:.3};--scenery-warmth:{:.1}%;{}",
+        appearance.shade,
+        appearance.warmth,
+        typography_style(typography),
+    );
+    if let Some(accent) = accent {
+        style.push_str(&format!(";--calendar-accent:{accent}"));
+    }
+    style
+}
+
+fn calendar_content<const N: usize>(
+    weeks: &[Week; N],
+    display_mode: DisplayMode,
+    anchor: NaiveDate,
+    today: NaiveDate,
+    typography: Typography,
+    with_sidebar: bool,
+    wrap_event_titles: bool,
+    schools: &[meals::SchoolMenu<'_>],
+    names: &Mappings,
+) -> (AnyView, String) {
+    match display_mode {
+        DisplayMode::Calendar => {
+            let (calendar, fit) = calendar_grid(
+                weeks,
+                typography,
+                with_sidebar,
+                wrap_event_titles,
+                today,
+                false,
+            );
+            let start = weeks
+                .first()
+                .map_or_else(|| crate::calendar::week_start(anchor), |week| week[0].date);
+            let footer = meals::footer(schools, start, today, names);
+            (
+                view! { <div class="calendar-layout">{calendar}{footer}</div> }.into_any(),
+                fit,
+            )
+        }
+        DisplayMode::Agenda => (
+            weekly_agenda::view(weeks, anchor, today, schools, names).into_any(),
+            String::new(),
+        ),
+    }
+}
+
 fn calendar_grid<const N: usize>(
     weeks: &[Week; N],
     typography: Typography,
     with_sidebar: bool,
     wrap_event_titles: bool,
     today: NaiveDate,
+    interactive: bool,
 ) -> (impl IntoView + use<N>, String) {
     let grid = GridMetrics::new(typography.calendar);
     let dimensions = format!(
@@ -556,7 +643,11 @@ fn calendar_grid<const N: usize>(
         grid.event_slot,
     );
     let layouts = weeks.each_ref().map(layout_week);
-    let fit = week_fit_rules(&layouts, grid);
+    let fit = if interactive {
+        String::new()
+    } else {
+        week_fit_rules(&layouts, grid)
+    };
     let weekdays = weeks.first().map_or(WEEKDAYS, |week| {
         week.each_ref()
             .map(|day| WEEKDAYS[day.date.weekday().num_days_from_sunday() as usize])
@@ -567,7 +658,9 @@ fn calendar_grid<const N: usize>(
             <div class="calendar-grid">
                 <div class="weekdays" aria-hidden="true">
                     {weekdays.into_iter().map(|day| view! {
-                        {if with_sidebar || typography.calendar.factor() > 1.0 {
+                        {if interactive {
+                            view! { <span>{&day[..3]}</span> }.into_any()
+                        } else if with_sidebar || typography.calendar.factor() > 1.0 {
                             view! {
                                 <span>
                                     <span class="weekday-full">{day}</span>
@@ -582,7 +675,7 @@ fn calendar_grid<const N: usize>(
                 </div>
                 <div class="weeks">
                     {weeks.iter().zip(layouts).enumerate().map(|(index, (week, layout))| {
-                        week_view(week, layout, grid, today, index == 0)
+                        week_view(week, layout, grid, today, index == 0, interactive)
                     }).collect_view()}
                 </div>
             </div>
@@ -691,6 +784,7 @@ fn typography_preview(typography: Typography, now: DateTime<Local>) -> impl Into
             },
             today,
             today,
+            false,
         )
     });
     let weeks = rolling_weeks(today, |date| {
@@ -830,8 +924,10 @@ fn week_view(
     grid: GridMetrics,
     today: NaiveDate,
     first_week: bool,
+    interactive: bool,
 ) -> impl IntoView + use<> {
-    let height = format!("--week-height:{}rem", grid.week_height(layout.slots));
+    let height =
+        (!interactive).then(|| format!("--week-height:{}rem", grid.week_height(layout.slots)));
     view! {
         <div class="week" style=height>
             <div class="week-days">
@@ -844,7 +940,7 @@ fn week_view(
                     {layout.events.into_iter().map(|placed| {
                         let first = week[placed.first_column].date;
                         let last = week[placed.last_column].date;
-                        event_view(placed, first, last)
+                        event_view(placed, first, last, interactive)
                     }).collect_view()}
                 </ul>
             })}
@@ -873,7 +969,12 @@ fn day_view(date: NaiveDate, today: NaiveDate, first_day: bool) -> impl IntoView
     }
 }
 
-fn event_view(placed: PlacedEvent<'_>, first: NaiveDate, last: NaiveDate) -> impl IntoView + use<> {
+fn event_view(
+    placed: PlacedEvent<'_>,
+    first: NaiveDate,
+    last: NaiveDate,
+    interactive: bool,
+) -> impl IntoView + use<> {
     let event = placed.event;
     let color = event.color.as_ref();
     let label = match event.start {
@@ -934,16 +1035,33 @@ fn event_view(placed: PlacedEvent<'_>, first: NaiveDate, last: NaiveDate) -> imp
         .span
         .is_some_and(|span| span.last > last)
         .then_some("true");
+    let title = event.name().to_owned();
+    let content = view! {
+        {event.start.map(|time| view! {
+            <time class="event-time" datetime=time.format("%H:%M").to_string()>
+                {time.format("%-I:%M %p").to_string()}
+            </time>
+        })}
+        <span class="event-title">{title.clone()}</span>
+    };
+    let content = if interactive {
+        let when = tablet::event_when(event, first);
+        view! {
+            <button class="tablet-event" type="button" data-tablet-event
+                aria-haspopup="dialog" aria-label=aria_label.clone()
+                data-event-title=title data-event-when=when>
+                {content}
+            </button>
+        }
+        .into_any()
+    } else {
+        content.into_any()
+    };
     view! {
         <li class=class data-continues-from=continues_from
             data-continues-to=continues_to data-event-span=event.span.is_some().then_some("")
-            style=style title=tooltip aria-label=aria_label>
-            {event.start.map(|time| view! {
-                <time class="event-time" datetime=time.format("%H:%M").to_string()>
-                    {time.format("%-I:%M %p").to_string()}
-                </time>
-            })}
-            <span class="event-title">{event.name().to_owned()}</span>
+            style=style title=(!interactive).then_some(tooltip) aria-label=(!interactive).then_some(aria_label)>
+            {content}
         </li>
     }
 }
@@ -1293,31 +1411,33 @@ END:VCALENDAR
         ).unwrap();
         let render = |display_mode, modules, lighting, anchor, menus: &Menus<'_>| {
             page(
-                &events,
+                DisplayData {
+                    sources: &events,
+                    forecast: (&WeatherSnapshot::Unavailable, TemperatureUnit::Fahrenheit),
+                    appearance: AppearanceSettings {
+                        display_mode,
+                        lighting,
+                        typography: Typography {
+                            school_menus: 125.try_into().unwrap(),
+                            ..Typography::default()
+                        },
+                        ..AppearanceSettings::default()
+                    },
+                    sidebar: Sidebar {
+                        calendar: modules,
+                        agenda: modules,
+                        ..Sidebar::default()
+                    },
+                    wrap_event_titles: false,
+                    selections: &Selections::new(),
+                    colors: None,
+                    meals: menus,
+                    names: &Mappings::default(),
+                    custom_legend: None,
+                    household: &household,
+                },
                 now,
                 anchor,
-                (&WeatherSnapshot::Unavailable, TemperatureUnit::Fahrenheit),
-                AppearanceSettings {
-                    display_mode,
-                    lighting,
-                    typography: Typography {
-                        school_menus: 125.try_into().unwrap(),
-                        ..Typography::default()
-                    },
-                    ..AppearanceSettings::default()
-                },
-                Sidebar {
-                    calendar: modules,
-                    agenda: modules,
-                    ..Sidebar::default()
-                },
-                false,
-                &Selections::new(),
-                None,
-                menus,
-                &Mappings::default(),
-                None,
-                &household,
             )
             .to_html()
         };
@@ -1398,6 +1518,47 @@ END:VCALENDAR
             assert!(!card("2027-01-02").contains("weekly-agenda-meals"));
             assert!(card("2027-01-04").contains("Pasta"));
         }
+        let render_tablet = |destination| {
+            tablet::page(
+                DisplayData {
+                    sources: &events,
+                    forecast: (&WeatherSnapshot::Fixture, TemperatureUnit::Fahrenheit),
+                    appearance: AppearanceSettings::default(),
+                    sidebar: Sidebar::default(),
+                    wrap_event_titles: true,
+                    selections: &Selections::new(),
+                    colors: None,
+                    meals: &menus,
+                    names: &Mappings::default(),
+                    custom_legend: None,
+                    household: &household,
+                },
+                now,
+                serde_json::from_value(destination).unwrap(),
+            )
+            .to_html()
+        };
+        let grid = render_tablet(serde_json::json!({"view": "calendar"}));
+        assert!(grid.contains(">December 2026</h1>"));
+        assert!(
+            grid.contains("data-wrap-event-titles") && grid.contains("data-tablet-event-dialog")
+        );
+        assert_eq!(grid.matches(r#"class="week""#).count(), 4);
+        assert_eq!(
+            grid.matches(r#"data-event-title="Concert rehearsal""#)
+                .count(),
+            9
+        );
+        assert!(grid.contains("Wednesday, December 30, 2026 · All day"));
+        assert!(!grid.contains("calendar-week-fit") && !grid.contains("weather-current"));
+        assert!(!grid.contains("Tomato soup"));
+        for destination in [
+            serde_json::json!({"view": "home"}),
+            serde_json::json!({"view": "calendar", "mode": "agenda"}),
+        ] {
+            assert!(render_tablet(destination).contains("Tomato soup"));
+        }
+
         let disabled = render(
             DisplayMode::Agenda,
             off,
@@ -1418,19 +1579,21 @@ END:VCALENDAR
         );
         let data = ics::parse(calendar.as_bytes(), today, today + Days::new(1)).unwrap();
         let html = page(
-            &fixture_sources(Some(&Snapshot::loaded(Arc::new(data)))),
+            DisplayData {
+                sources: &fixture_sources(Some(&Snapshot::loaded(Arc::new(data)))),
+                forecast: (&WeatherSnapshot::Unavailable, TemperatureUnit::Fahrenheit),
+                appearance: AppearanceSettings::default(),
+                sidebar: Sidebar::default(),
+                wrap_event_titles: false,
+                selections: &Selections::new(),
+                colors: None,
+                meals: &Menus::default(),
+                names: &Mappings::default(),
+                custom_legend: None,
+                household: &crate::chores::Household::default(),
+            },
             Local::now(),
             today,
-            (&WeatherSnapshot::Unavailable, TemperatureUnit::Fahrenheit),
-            AppearanceSettings::default(),
-            Sidebar::default(),
-            false,
-            &Selections::new(),
-            None,
-            &Menus::default(),
-            &Mappings::default(),
-            None,
-            &crate::chores::Household::default(),
         )
         .to_html();
         assert!(!html.contains("source-label"));

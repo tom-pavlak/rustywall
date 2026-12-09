@@ -61,40 +61,9 @@ pub(crate) fn page() -> impl IntoView {
                                 </button>
                             </section>
                         </div>
-                        <section class="remote-chores" data-chores-screen hidden>
-                            <div class="remote-chores-heading" data-members-after>
-                                <h1>"Chores"</h1>
-                                <button class="remote-manage" type="button" data-manage disabled>"Manage"</button>
-                            </div>
-                            <div class="remote-members" data-members role="group" aria-label="Household member"></div>
-                            <p class="remote-chore-loading" data-chore-loading role="status">"Loading chores…"</p>
-                            <section class="remote-chore-card" data-mine-card hidden>
-                                <div class="remote-chore-card-heading"><h2>"My chores"</h2><p data-progress-label aria-live="polite"></p></div>
-                                <div class="remote-chore-list-card" data-my-chores></div>
-                            </section>
-                            <section class="remote-chore-card" data-available-card hidden>
-                                <h2>"Available chores"</h2>
-                                <div class="remote-chore-list-card" data-available-chores></div>
-                            </section>
-                            <template data-star-icon>{icon(Icon::Star)}</template>
-                        </section>
-                        <section class="remote-chores remote-rewards" data-rewards-screen hidden>
-                            <div class="remote-chores-heading" data-members-after>
-                                <h1>"Rewards"</h1>
-                                <button class="remote-manage" type="button" data-manage disabled>"Manage"</button>
-                            </div>
-                            <p class="remote-feedback" data-rewards-feedback role="status" hidden></p>
-                            <div class="remote-rewards-content" data-rewards-content></div>
-                            <dialog class="remote-redeem-dialog" data-redeem-dialog aria-labelledby="redeem-title" aria-describedby="redeem-details">
-                                <h2 id="redeem-title"></h2>
-                                <p id="redeem-details"></p>
-                                <p class="remote-feedback" data-redeem-error role="alert" hidden></p>
-                                <div class="remote-reward-actions">
-                                    <button type="button" class="remote-chore-action" data-redeem-cancel>"Cancel"</button>
-                                    <button type="button" class="remote-chore-action" data-redeem-confirm>"Redeem"</button>
-                                </div>
-                            </dialog>
-                        </section>
+                        {chores_screen(true, true)}
+                        {rewards_screen(true, true)}
+                        {star_template()}
                         <section class="remote-household settings" data-household-screen hidden>
                             <div class="remote-chores-heading">
                                 <h1 data-household-title tabindex="-1">"Manage household"</h1>
@@ -135,4 +104,74 @@ fn mode_button(command: &'static str, name: &'static str, symbol: Icon) -> impl 
             <small aria-hidden="true">"✓ Active"</small>
         </button>
     }
+}
+
+pub(super) fn chores_screen(manage: bool, hidden: bool) -> impl IntoView {
+    view! {
+        <section class="remote-chores" data-chores-screen hidden=hidden>
+            {screen_heading("Chores", manage)}
+            {manage.then(members)}
+            <p class="remote-chore-loading" data-chore-loading role="status">"Loading chores…"</p>
+            <section class="remote-chore-card" data-mine-card hidden>
+                <div class="remote-chore-card-heading">
+                    {chore_card_title("My chores", manage)}
+                    <p data-progress-label aria-live="polite"></p>
+                </div>
+                <div class="remote-chore-list-card" data-my-chores></div>
+            </section>
+            <section class="remote-chore-card" data-available-card hidden>
+                {chore_card_title("Available chores", manage)}
+                <div class="remote-chore-list-card" data-available-chores></div>
+            </section>
+        </section>
+    }
+}
+
+pub(super) fn rewards_screen(manage: bool, hidden: bool) -> impl IntoView {
+    view! {
+        <section class="remote-chores remote-rewards" data-rewards-screen hidden=hidden>
+            {screen_heading("Rewards", manage)}
+            <p class="remote-feedback" data-rewards-feedback role="status" hidden></p>
+            <div class="remote-rewards-content" data-rewards-content></div>
+            <dialog class="remote-redeem-dialog" data-redeem-dialog aria-labelledby="redeem-title" aria-describedby="redeem-details">
+                <h2 id="redeem-title"></h2>
+                <p id="redeem-details"></p>
+                <p class="remote-feedback" data-redeem-error role="alert" hidden></p>
+                <div class="remote-reward-actions">
+                    <button type="button" class="remote-chore-action" data-redeem-cancel>"Cancel"</button>
+                    <button type="button" class="remote-chore-action" data-redeem-confirm>"Redeem"</button>
+                </div>
+            </dialog>
+        </section>
+    }
+}
+
+fn screen_heading(title: &'static str, manage: bool) -> impl IntoView {
+    if manage {
+        view! {
+            <div class="remote-chores-heading" data-members-after>
+                <h1>{title}</h1>
+                <button class="remote-manage" type="button" data-manage disabled>"Manage"</button>
+            </div>
+        }
+        .into_any()
+    } else {
+        view! { <h2 class="tablet-household-panel-title">{title}</h2> }.into_any()
+    }
+}
+
+fn chore_card_title(title: &'static str, manage: bool) -> impl IntoView {
+    if manage {
+        view! { <h2>{title}</h2> }.into_any()
+    } else {
+        view! { <h3>{title}</h3> }.into_any()
+    }
+}
+
+pub(super) fn members() -> impl IntoView {
+    view! { <div class="remote-members" data-members role="group" aria-label="Household member"></div> }
+}
+
+pub(super) fn star_template() -> impl IntoView {
+    view! { <template data-star-icon>{icon(Icon::Star)}</template> }
 }

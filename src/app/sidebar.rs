@@ -85,6 +85,17 @@ fn today_rows<'a>(
 }
 
 fn upcoming_module(weeks: &[Week], today: NaiveDate, lookahead: u8) -> impl IntoView + use<> {
+    upcoming(weeks, today, 1, lookahead, "Upcoming")
+}
+
+pub(super) fn upcoming(
+    weeks: &[Week],
+    today: NaiveDate,
+    first: u8,
+    lookahead: u8,
+    title: &'static str,
+) -> impl IntoView + use<> {
+    let first = today + Days::new(u64::from(first));
     let last = today + Days::new(u64::from(lookahead));
     let tomorrow = today + Days::new(1);
     let mut total = 0;
@@ -93,7 +104,7 @@ fn upcoming_module(weeks: &[Week], today: NaiveDate, lookahead: u8) -> impl Into
     for day in weeks
         .iter()
         .flatten()
-        .filter(|day| (tomorrow..=last).contains(&day.date))
+        .filter(|day| (first..=last).contains(&day.date))
     {
         let events = day
             .events
@@ -126,7 +137,7 @@ fn upcoming_module(weeks: &[Week], today: NaiveDate, lookahead: u8) -> impl Into
     } else {
         view! { <div class="agenda-dates">{groups}</div> }.into_any()
     };
-    module("upcoming", "Upcoming", total, shown, body)
+    module("upcoming", title, total, shown, body)
 }
 
 fn sorted_rows<'a>(rows: impl Iterator<Item = Row<'a>>, limit: usize) -> (Vec<Row<'a>>, usize) {

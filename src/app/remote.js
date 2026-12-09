@@ -193,12 +193,7 @@
     chores.addEventListener("click", event => {
         const target = event.target.closest("[data-chore-action]");
         if (!target || target.disabled) return;
-        send({
-            action: target.dataset.choreAction,
-            member: choresScreen.member,
-            occurrence: target.dataset.occurrence,
-            version: target.dataset.version,
-        }, "chores");
+        send(choreFields(target, choresScreen.member), "chores");
     });
     for (const manage of manageButtons) {
         manage.addEventListener("click", () => {
