@@ -149,6 +149,7 @@ pub struct Admin {
     enabled: Option<String>,
     member: String,
     original: Option<usize>,
+    remove_from_family_goal: Option<String>,
 }
 
 pub(crate) struct HistoryEntry<'a> {
@@ -166,14 +167,22 @@ impl Household {
         self.rewards_enabled() && (self.rewards.family.is_some() || !self.rewards.goals.is_empty())
     }
 
+    pub(crate) fn has_unfinished_family_goal(&self) -> bool {
+        self.rewards_enabled()
+            && self
+                .rewards
+                .family
+                .as_ref()
+                .is_some_and(|goal| goal.achieved_at_amount.is_none())
+    }
+
     fn family_earned(&self, goal: &FamilyGoal) -> i64 {
         self.transactions
             .iter()
             .enumerate()
             .skip(goal.start)
             .filter(|(index, tx)| tx.qualifies && tx.original.unwrap_or(*index) >= goal.start)
-            .map(|(_, tx)| tx.amount)
-            .sum()
+            .fold(0, |earned, (_, tx)| (earned + tx.amount).max(0))
     }
 
     pub(crate) fn update_family_goal(&mut self) {
@@ -483,6 +492,13 @@ impl Household {
                     return Err("Choose a household member.");
                 }
                 let award = matches!(action, AdminAction::Award);
+                let remove_from_family_goal =
+                    !award && form.remove_from_family_goal.as_deref() == Some("1");
+                if remove_from_family_goal && !self.has_unfinished_family_goal() {
+                    return Err(
+                        "The family goal is no longer open. Uncheck the family goal option to remove personal stars.",
+                    );
+                }
                 let amount = i64::from(positive(form.value)?);
                 self.transactions.push(Transaction {
                     member: form.member,
@@ -492,7 +508,7 @@ impl Household {
                     occurrence: String::new(),
                     original: None,
                     redemption: None,
-                    qualifies: award,
+                    qualifies: award || remove_from_family_goal,
                     reason: None,
                 });
             }
@@ -726,6 +742,47 @@ mod tests {
             instant,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn removing_stars_from_a_family_goal_stops_at_zero() {
+        let mut data = household();
+        let removal = json!({
+            "action": "remove_stars", "member": "lucy", "value": 8,
+            "remove_from_family_goal": "1"
+        });
+        assert!(edit(&mut data, removal.clone()).is_err());
+        assert!(data.transactions.is_empty());
+
+        edit(
+            &mut data,
+            json!({"action":"save_family","title":"Family outing","value":10}),
+        )
+        .unwrap();
+        edit(
+            &mut data,
+            json!({"action":"award","member":"lucy","value":5}),
+        )
+        .unwrap();
+        edit(&mut data, removal.clone()).unwrap();
+        assert_eq!(balance(&data, 0), -3);
+        assert_eq!(data.family_view().unwrap().earned, 0);
+
+        edit(
+            &mut data,
+            json!({"action":"award","member":"julia","value":2}),
+        )
+        .unwrap();
+        assert_eq!(data.family_view().unwrap().earned, 2);
+        edit(
+            &mut data,
+            json!({"action":"award","member":"julia","value":8}),
+        )
+        .unwrap();
+        assert!(data.family_view().unwrap().achieved);
+        assert!(edit(&mut data, removal).is_err());
+        assert_eq!(balance(&data, 0), -3);
+        assert_eq!(data.family_view().unwrap().earned, 10);
     }
 
     #[test]

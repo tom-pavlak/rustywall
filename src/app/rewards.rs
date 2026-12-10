@@ -108,7 +108,8 @@ pub(super) fn editors(household: &Household) -> impl IntoView + use<> {
     let manage = (!members.is_empty()).then(|| {
         let members = serde_json::to_string(&members).expect("member views serialize");
         view! {
-            <button type="button" class="remote-manage-stars" data-manage-stars=members aria-haspopup="dialog">
+            <button type="button" class="remote-manage-stars" data-manage-stars=members aria-haspopup="dialog"
+                data-unfinished-family-goal=household.has_unfinished_family_goal().then_some("")>
                 <span class="settings-row-identity">
                     <span class="chore-stars">{icon(Icon::Star)}</span>
                     "Manage stars"
@@ -215,6 +216,8 @@ pub(super) fn recent_activity(household: &Household) -> Option<AnyView> {
                 |reward| format!("Redeemed {}", reward_name(&reward.title, reward.emoji.as_deref()))),
         };
         let amount = transaction.amount;
+        let reduced_family_goal = transaction.qualifies && amount < 0
+            && matches!(transaction.kind, TransactionKind::Adjustment);
         let units = if amount.unsigned_abs() == 1 { "star" } else { "stars" };
         view! {
             <div class="settings-group reward-history-row">
@@ -224,6 +227,7 @@ pub(super) fn recent_activity(household: &Household) -> Option<AnyView> {
                         <span>{member}</span>{star_value(format!("{amount:+}"), format!("{amount} {units}"), false)}
                         <span>{day}</span>{entry.reversed.then_some("Reversed")}
                     </span>
+                    {reduced_family_goal.then(|| view! { <span class="settings-detail">"Also applied to the family goal"</span> })}
                 </div>
                 {(!entry.reversed && !matches!(transaction.kind, TransactionKind::Adjustment)).then(|| view! {
                     <form method="post" action=EDIT>
@@ -335,6 +339,10 @@ pub(super) fn manage_stars_dialog() -> impl IntoView {
                 <div class="remote-members" role="group" aria-label="Household member" data-stars-members></div>
                 <input type="hidden" name="member"/>
                 {amount_field("Stars", String::new())}
+                <label class="settings-checkbox" data-stars-family-option hidden>
+                    <input type="checkbox" name="remove_from_family_goal" value="1" disabled/>
+                    "Also remove stars from the family goal"
+                </label>
                 <p class="remote-household-error" role="alert" data-stars-error hidden></p>
                 <div class="remote-stars-actions">
                     <button type="submit" name="action" value="award">"Award stars"</button>
