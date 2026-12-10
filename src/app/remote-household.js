@@ -10,6 +10,7 @@ const householdScreen = (() => {
     const starsForm = starsDialog.querySelector("form");
     const starsError = starsDialog.querySelector("[data-stars-error]");
     const starsCards = starsDialog.querySelector("[data-stars-members]");
+    const starsFamilyOption = starsForm.querySelector("[data-stars-family-option]");
     const visualViewport = window.visualViewport;
     let request;
     let timer;
@@ -35,6 +36,8 @@ const householdScreen = (() => {
         const members = JSON.parse(button.dataset.manageStars);
         starMembers = members;
         starsForm.reset();
+        starsFamilyOption.hidden = !("unfinishedFamilyGoal" in button.dataset);
+        starsForm.elements.remove_from_family_goal.disabled = starsFamilyOption.hidden;
         starsError.hidden = true;
         selectStarMember(remoteMembers.selected);
         fitStarsDialog();
@@ -149,6 +152,9 @@ const householdScreen = (() => {
         if (form?.classList.contains("reward-editor")) {
             fields.set("eligible", JSON.stringify(fields.getAll("reward_member")));
             fields.delete("reward_member");
+        }
+        if (form === starsForm && submitter?.value !== "remove_stars") {
+            fields.delete("remove_from_family_goal");
         }
         if (fields && submitter?.name) fields.append(submitter.name, submitter.value);
         if (form === pinForm) pinForm.reset();

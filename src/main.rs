@@ -2744,6 +2744,28 @@ mod tests {
         let agenda = html(request(&restarted, "/", None).await).await;
         assert!(agenda.contains(r#"aria-label="15 of 40 stars""#));
         assert!(agenda.contains(r#"aria-label="-2 of 5 stars""#));
+
+        let mut editor = remote_http_request("/remote/household", host, false, None);
+        editor.headers_mut().insert(COOKIE, cookie.parse().unwrap());
+        let editor = restarted.clone().oneshot(editor).await.unwrap();
+        let revision = editor.headers()[ETAG].clone();
+        assert!(html(editor).await.contains("data-unfinished-family-goal"));
+
+        let removal =
+            format!("action=remove_stars&member={member}&value=3&remove_from_family_goal=1");
+        let mut edit = remote_http_request(admin_path, host, false, Some((&removal, Some(origin))));
+        edit.headers_mut().insert(IF_MATCH, revision);
+        edit.headers_mut().insert(COOKIE, cookie.parse().unwrap());
+        let edited = restarted.clone().oneshot(edit).await.unwrap();
+        assert_eq!(edited.status(), StatusCode::OK);
+        assert!(
+            html(edited)
+                .await
+                .contains("Also applied to the family goal")
+        );
+        let view = read(launch()).await;
+        assert_eq!(view["members"][0]["balance"], -5);
+        assert_eq!(view["goals"]["family"]["earned"], 12);
         assert_eq!(
             remote_request(
                 &restarted,
